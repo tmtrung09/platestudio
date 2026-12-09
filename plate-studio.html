@@ -4405,6 +4405,13 @@ html body .btn.btn-icon-only:focus-visible{outline:2px solid var(--ac);outline-o
 html body .btn.btn-icon-only.btn-ghost:hover:not(:disabled){color:var(--t)!important}
 </style>
 <style id="printer-monitor-styles">
+#printer-tracking-settings{position:fixed;inset:0;margin:auto;width:min(460px,calc(100vw - 24px));max-height:calc(100dvh - 24px);overflow:auto;color:var(--t);background:var(--s);border:0;animation:none}
+#printer-tracking-settings:not([open]){display:none!important}
+#printer-tracking-settings::backdrop{background:rgba(0,0,0,.56)}
+.pm-tracking-option{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:44px;padding:10px 12px;border-radius:12px;background:var(--s2);cursor:pointer}
+.pm-tracking-option input{appearance:auto;inline-size:24px;block-size:24px;margin:0;flex:none;accent-color:var(--ac)}
+.pm-tracking-help,.pm-tracking-status{font-size:13px;color:var(--t2);line-height:1.5}
+.pm-tracking-status{min-height:1.5em}
 .pm-workspace {
   min-width: 0;
   font-family:'Be Vietnam Pro',sans-serif;
@@ -5216,6 +5223,7 @@ body.staff-report-mode .platedio-mobile-brand{display:none!important}
       <section class="more-group" data-more-group="system">
         <div class="more-group-title">Hệ thống</div>
         <div class="more-group-grid">
+          <button class="more-item" data-more-tone="sky" data-owner-only style="display:none" onclick="closeMoreSheet();window.PlatePrinterMonitor?.openSettings()"><span data-printer-settings-icon aria-hidden="true"></span>Cài đặt hệ thống</button>
           <button class="more-item" data-more-tone="violet" data-platedio-install-action onclick="closeMoreSheet();window.PlatedioInstall?.open()"><span data-platedio-install-icon aria-hidden="true"></span>Cài platedio</button>
           <button class="more-item" data-more-tone="sky" onclick="closeMoreSheet();openCameraSoundLibrary()"><svg viewBox="0 0 24 24"><path d="M9 18V5l11-2v13M9 8l11-2"/><ellipse cx="6" cy="18" rx="3" ry="3"/><ellipse cx="17" cy="16" rx="3" ry="3"/></svg>Âm thanh chụp</button>
           <button class="more-item" data-more-tone="violet" data-sidebar-page="access" data-owner-only="true" onclick="closeMoreSheet();openAccessManagement()"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3"/><path d="M5 21v-2a7 7 0 0 1 14 0v2M19 8h3M20.5 6.5v3"/></svg>Phân quyền</button>
@@ -5898,6 +5906,19 @@ body.staff-report-mode .platedio-mobile-brand{display:none!important}
 <div id="dlg-plate"    class="dlg-ov" style="display:none"></div>
 <div id="dlg-fil"      class="dlg-ov" style="display:none"></div>
 <div id="dlg-mv"       class="dlg-ov" style="display:none"></div>
+<dialog id="printer-tracking-settings" class="dlg" aria-labelledby="printer-tracking-title">
+  <h2 id="printer-tracking-title" class="dlg-title">Cài đặt hệ thống</h2>
+  <label class="pm-tracking-option">
+    Theo dõi máy in
+    <input type="checkbox" role="switch" aria-describedby="printer-tracking-help" disabled>
+  </label>
+  <p id="printer-tracking-help" class="pm-tracking-help">Áp dụng cho cả xưởng. Khi bật, web kiểm tra định kỳ theo giờ in xong Bambu ước tính. Khi tắt, em vẫn xem được lịch sử đã ghi.</p>
+  <p class="pm-tracking-status" role="status"></p>
+  <div class="dlg-actions">
+    <button type="button" class="btn btn-ghost" data-tracking-retry hidden>Thử lại</button>
+    <button type="button" class="btn btn-ghost" data-tracking-close autofocus>Đóng</button>
+  </div>
+</dialog>
 <dialog id="staff-password-dialog" class="dlg" aria-labelledby="staff-password-title" aria-describedby="staff-password-account">
   <h2 id="staff-password-title" class="dlg-title">Đặt mật khẩu mới cho nhân viên</h2>
   <p id="staff-password-account"></p>
@@ -9115,7 +9136,7 @@ function productionDefaultRoute(){
 }
 function productionNavigationHTML(page){
   const mode=productionMode(page),modes=[['needs','Cần in','reminders',productionNeedsAllowed()],['plates','Plate & máy',productionCan('plates.plan')?'plates':'printer-monitor',productionCan('plates.plan')||productionCan('progress.view')],['progress','Tiến độ','progress',productionCan('progress.view')]];
-  return `<nav class="production-navigation" aria-label="Không gian sản xuất">${modes.filter(item=>item[3]).map(([key,label,route])=>`<button type="button" class="production-mode${mode===key?' is-active':''}" data-production-mode="${key}" ${mode===key?'aria-current="page"':''} onclick="goPage('${route}')">${appIcon(key==='needs'?'order':key==='plates'?'plate':'progress')}<span>${label}</span></button>`).join('')}${mode==='plates'?`<div class="production-plate-tools">${[['plates','Danh sách plate'],['printer-monitor','Máy trực tiếp'],['print-plans','Lịch máy'],['machine-setup','Khay nhựa']].filter(([route])=>route==='printer-monitor'||productionCan('plates.plan')).map(([route,label])=>`<button type="button" class="btn btn-ghost btn-sm" ${page===route?'aria-current="page"':''} onclick="goPage('${route}')">${label}</button>`).join('')}</div>`:''}</nav>`;
+  return `<nav class="production-navigation" aria-label="Không gian sản xuất">${modes.filter(item=>item[3]).map(([key,label,route])=>`<button type="button" class="production-mode${mode===key?' is-active':''}" data-production-mode="${key}" ${mode===key?'aria-current="page"':''} onclick="goPage('${route}')">${appIcon(key==='needs'?'order':key==='plates'?'plate':'progress')}<span>${label}</span></button>`).join('')}${mode==='plates'?`<div class="production-plate-tools">${[['plates','Danh sách plate'],['printer-monitor','Theo dõi máy'],['print-plans','Lịch máy'],['machine-setup','Khay nhựa']].filter(([route])=>route==='printer-monitor'||productionCan('plates.plan')).map(([route,label])=>`<button type="button" class="btn btn-ghost btn-sm" ${page===route?'aria-current="page"':''} onclick="goPage('${route}')">${label}</button>`).join('')}</div>`:''}</nav>`;
 }
 function renderProductionNavigation(page){
   if(!PRODUCTION_ROUTES.includes(page))return;
@@ -10373,6 +10394,7 @@ function legacyRenderSb() {
 /* Thư viện icon SVG nội bộ: một nguồn nét vẽ cho sidebar, toolbar và trạng thái. */
 function appIcon(kind) {
   const icons = {
+    settings:'<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/>',
     'more-dots':'<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
     help:'<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 0 1 6 0c0 2-3 2-3 4m0 3h.01"/>',
     warning:'<path d="m12 3 10 18H2z"/><path d="M12 9v5M12 17h.01"/>',
@@ -10487,6 +10509,7 @@ function renderSb() {
       item('filaments','Màu nhựa','filament',fils.length)
     ,{forceOpen:['projects','filaments'].includes(curPage)})}
     ${sidebarNavGroup('system','Hệ thống',
+      `<button class="sb-nav-item" type="button" data-owner-only style="display:none" onclick="window.PlatePrinterMonitor?.openSettings()">${appIcon('settings')}<span class="sb-nav-label">Cài đặt hệ thống</span></button>`+
       `<button class="sb-nav-item" type="button" data-sidebar-permission="trash.manage" onclick="openTrash()">${sidebarIcon('trash')}<span class="sb-nav-label">Thùng rác</span>${trashItems.length?`<span class="sb-nav-count">${trashItems.length}</span>`:''}</button>`+
       `<button class="sb-nav-item" type="button" data-sidebar-permission="activity.view" onclick="openActivityLog()">${sidebarIcon('progress')}<span class="sb-nav-label">Nhật ký hoạt động</span></button>`+
       `<button class="sb-nav-item" type="button" data-platedio-install-action onclick="window.PlatedioInstall?.open()">${sidebarIcon('data')}<span class="sb-nav-label">Cài platedio</span></button>`+

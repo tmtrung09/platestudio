@@ -1,5 +1,5 @@
 import {PGlite} from '@electric-sql/pglite';
-import {readFileSync} from 'node:fs';
+import {readFileSync,readdirSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
 const db=new PGlite(),ws=randomUUID(),other=randomUUID(),owner=randomUUID(),reader=randomUUID(),outsider=randomUUID(),token=randomUUID();
@@ -13,6 +13,9 @@ create function is_workspace_owner(id uuid) returns boolean language sql stable 
 grant usage on schema auth to authenticated,anon;`);
 await db.exec(readFileSync('supabase/migrations/202610100001_printer_monitor.sql','utf8'));
 await db.exec(readFileSync('supabase/migrations/202611020001_nonretryable_business_conflicts.sql','utf8'));
+const trackingMigration=readdirSync('supabase/migrations').find(name=>name.endsWith('_printer_tracking_intervals.sql'));
+assert.ok(trackingMigration);
+await db.exec(readFileSync('supabase/migrations/'+trackingMigration,'utf8'));
 await db.query('insert into printer_cloud_connections(workspace_id,sealed_session,connected_by) values($1,$2,$3)',[ws,'{"cipher":"private"}',owner]);
 const claim=async(lease=token)=>(await db.query('select claim_printer_monitor($1,$2) ok',[ws,lease])).rows[0].ok;
 await db.exec('set role service_role');assert.equal(await claim(),true);assert.equal(await claim(randomUUID()),false,'Only one active producer');
@@ -24,6 +27,20 @@ await assert.rejects(()=>commit(randomUUID()),e=>e.code==='PT409','Stale produce
 await db.exec('reset role');await db.exec(`update printer_monitor_runs set linked_models='[{"modelId":"kept"}]',links_revision='2026-10-10'`);await db.exec('set role service_role');await commit(token,[],[{...run,printingMs:20}]);
 assert.equal((await db.query('select linked_models from printer_monitor_runs')).rows[0].linked_models[0].modelId,'kept','Telemetry must not overwrite manual model links');
 await assert.rejects(()=>commit(token,[{bad:true}],[{...run,printingMs:999}]),e=>e.code==='23502');assert.equal((await db.query('select data from printer_monitor_runs')).rows[0].data.printingMs,20);
+await db.exec('reset role');
+await db.query('update workspaces set printer_tracking_enabled=false where id=$1',[ws]);
+await db.exec('set role service_role');
+assert.equal(await claim(randomUUID()),false,'Disabled workspace cannot claim a sample');
+await assert.rejects(()=>commit(),e=>e.code==='PT409','Disabling blocks an in-flight commit');
+await db.exec('reset role');
+await db.query('update workspaces set printer_tracking_enabled=true where id=$1',[ws]);
+await db.exec('set role service_role');
+assert.equal(await claim(randomUUID()),false,'A new tab cannot bypass the five-minute cooldown');
+await assert.rejects(()=>commit(),e=>e.code==='PT409','Re-enabling cannot revive the old sample');
+await db.exec('reset role');
+await db.query("update printer_cloud_connections set last_sample_started_at=now()-interval '5 minutes' where workspace_id=$1",[ws]);
+await db.exec('set role service_role');
+assert.equal(await claim(randomUUID()),true,'The next interval can be sampled');
 await db.exec('reset role');await db.query("select set_config('request.jwt.claim.sub',$1,false)",[reader]);await db.exec('set role authenticated');
 assert.equal((await db.query('select count(*)::int n from printer_monitor_events')).rows[0].n,1);await assert.rejects(()=>db.query('select sealed_session from printer_cloud_connections'),/permission denied/);
 await assert.rejects(()=>claim(),/permission denied/);await assert.rejects(()=>commit(),/permission denied/);await assert.rejects(()=>db.query('delete from printer_monitor_runs'),/permission denied/);

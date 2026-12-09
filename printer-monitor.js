@@ -12,13 +12,13 @@
   };
   let scope = "",
     generation = 0,
-    abort = null,
-    streaming = false,
+    pollAbort = null,
     polling = false,
     connected = false,
     cursor = 0,
     primed = false,
-    lastPoll = 0;
+    nextPollAt = 0,
+    trackingEnabled = null;
   let snapshot = { devices: {} },
     events = [],
     historyRows = [],
@@ -34,8 +34,7 @@
     modal = null,
     detailSelection = null,
     detailReturnScroll = 0;
-  let updatePending=false,updateTimer=0,pollFailures=0,pollRetryAt=0,streamReconnectTimer=0,streamFailures=0;
-  const UPDATE_READ_MS=1000;
+  const MINUTE_MS = 60000;
   const detailRequests = new Set(), detailErrors = new Map();
   const requiredTypes = new Set(['printer_finished','printer_paused','printer_failed','printer_stopped','printer_error']);
   let requiredAlerts=new Map(), alertOverlay=null, alertFocus=null, alertRelease=null, alertLockPending=false, alertBusy=false, alertStoreDirty=true;
@@ -59,6 +58,7 @@
       !STAFF_RECEIVING_MODE,
   });
   const key = () => `ps_printers_v1_${scope}`;
+  const trackingSignalKey = () => `ps_printer_tracking_v1_${scope}`;
   const save = () => {
     try {
       localStorage.setItem(
@@ -83,8 +83,29 @@
   };
   const thumb = (url) =>
     `<span class="pm-thumb" aria-hidden="true">${icon("model")}${url ? `<img src="${e(url)}" alt="" loading="lazy" onerror="this.hidden=true">` : ""}</span>`;
-  const stale = (d) =>
-    !connected || !d.lastReport || Date.now() - Date.parse(d.lastReport) > 120000;
+  function etaAt(device) {
+    if (device?.phase !== "RUNNING" || device.online === false || !Number.isFinite(device.remainingMinutes)) return NaN;
+    return Date.parse(device.etaObservedAt || device.lastReport) + device.remainingMinutes * MINUTE_MS;
+  }
+  function trackingInterval(devices, now = Date.now()) {
+    const intervals = devices.filter(device => device.online !== false).map(device => {
+      if (!["RUNNING", "PREPARE", "PAUSE"].includes(device.phase)) return 15;
+      const remaining = (etaAt(device) - now) / MINUTE_MS;
+      if (!Number.isFinite(remaining)) return 10;
+      if (remaining <= 30) return 5;
+      return remaining <= 120 ? 10 : 20;
+    });
+    return (intervals.length ? Math.min(...intervals) : 15) * MINUTE_MS;
+  }
+  const stale = (d) => !connected || trackingEnabled === false || !d.lastReport ||
+    Date.now() - Date.parse(d.lastReport) > trackingInterval([d], Date.parse(d.lastReport)) + 2 * MINUTE_MS;
+  function progressCheckLabel(device) {
+    const check = device.progressCheck;
+    if (device.phase !== "RUNNING" || device.online === false || !check || stale(device)) return "";
+    const comparison = check.difference < -5 ? "Chậm hơn dự kiến"
+      : check.difference > 5 ? "Nhanh hơn dự kiến" : "Gần tiến độ dự kiến";
+    return `${comparison} · Thực tế ${check.actual}% / Ước tính ${check.expected}%`;
+  }
   function setText(node, value) {
     if (node && node.textContent !== value) node.textContent = value;
   }
@@ -121,6 +142,9 @@
     const session = await sb.auth.getSession();
     if (!session.data?.session?.access_token)
       throw new Error("Phiên đăng nhập đã hết hạn.");
+    const latest = context();
+    if (signal?.aborted || !latest.allowed || latest.user !== ctx.user || latest.workspace !== ctx.workspace)
+      throw new Error("Phiên theo dõi máy đã thay đổi.");
     const response = await fetch(SUPABASE_URL + "/functions/v1/bambu-monitor", {
       method: "POST",
       headers: {
@@ -136,8 +160,8 @@
     });
     return response;
   }
-  async function request(body) {
-    const response = await api(body),
+  async function request(body, signal) {
+    const response = await api(body, signal),
       data = await response.json();
     if (!response.ok || data.error){const error=new Error(data.error || "Chưa nhận được dữ liệu máy in.");error.status=response.status;throw error;}
     return data;
@@ -298,7 +322,7 @@
     if(!spoken)playNotificationSound();
   }
   function pumpRequiredAlerts() {
-    const ctx=context(),valid=ctx.allowed&&scope===ctx.workspace+':'+ctx.user;
+    const ctx=context(),valid=ctx.allowed&&trackingEnabled!==false&&scope===ctx.workspace+':'+ctx.user;
     window.PlatePrinterVoice?.configure(valid?scope:'',valid);
     if(!valid){closeRequiredAlert({restoreFocus:!document.hidden});return;}
     syncRequiredAlerts();reconcileRequiredAlerts();
@@ -323,6 +347,7 @@
     }).catch(()=>{}).finally(()=>{if(gen===generation)alertLockPending=false;});
   }
   function receive(data, { initial = false } = {}) {
+    if (typeof data.trackingEnabled === "boolean") trackingEnabled = data.trackingEnabled;
     connected = !!data.connected;
     snapshot = data.state || snapshot;
     const known = new Map(events.map((event) => [event.id, event]));
@@ -345,7 +370,7 @@
         if(!prior||at>before||at===before&&event.printerSequence>Number(prior.printerSequence||0))lastPrinterTransitions[event.printerId]=event;
       }
       cursor = Math.max(cursor, Number(row.seq));
-      if (primed && !initial && !isIgnored(event.printerId, event)) {
+      if (primed && !initial && trackingEnabled !== false && !isIgnored(event.printerId, event)) {
         fresh.push(event);
       }
     }
@@ -376,130 +401,136 @@
     renderPin();
     pumpRequiredAlerts();
   }
-  function scheduleUpdateRead(){
-    updatePending=true;
-    if(updateTimer||polling||!scope||!context().allowed)return;
-    const gen=generation;
-    updateTimer=setTimeout(()=>{updateTimer=0;if(gen===generation&&scope&&context().allowed)void poll({force:true,automatic:true});},Math.max(0,UPDATE_READ_MS-(Date.now()-lastPoll),pollRetryAt-Date.now()));
+  function cancelPoll() {
+    pollAbort?.abort();
+    pollAbort = null;
+    polling = false;
   }
-  async function poll({ initial = false, force = false, automatic = false } = {}) {
-    if(!context().allowed)return;
-    const cameraPending=typeof batchCameraHasPending==='function'&&batchCameraHasPending();
-    if(!initial&&cameraPending&&Date.now()-lastPoll<15000)return;
-    if (
-      polling ||
-      !scope ||
-      ((!force||automatic)&&Date.now()<pollRetryAt) ||
-      (!force && Date.now() - lastPoll < (connected ? (streaming?15000:5000) : 60000))
-    )
-      return;
+  async function poll({ initial = false, force = false } = {}) {
+    if (!scope || !context().allowed || !navigator.onLine || polling ||
+        (!force && (trackingEnabled === false || Date.now() < nextPollAt))) return;
+    if (!force && Date.now() < nextPollAt + MINUTE_MS &&
+        typeof batchCameraHasPending === "function" && batchCameraHasPending()) return;
+
     const gen = generation;
+    const controller = new AbortController();
     polling = true;
-    lastPoll = Date.now();
-    clearTimeout(updateTimer);updateTimer=0;updatePending=false;
+    pollAbort = controller;
+    const timeout = setTimeout(() => controller.abort(), 75000);
+    const isCurrent = () => gen === generation && pollAbort === controller && context().allowed;
     try {
-      let data = await request({
-        action: "read",
-        cursor: initial ? 0 : cursor,
-        initial,
-        history:initial||(curPage==='printer-monitor'&&view==='history'),
-      });
-      if (gen !== generation) return;
+      const action = trackingEnabled === false ? "read" : "sample";
+      const data = await request({
+        action, cursor: initial ? 0 : cursor, initial,
+        history: initial || (curPage === "printer-monitor" && view === "history"),
+      }, controller.signal);
+      if (!isCurrent() || controller.signal.aborted || data.cancelled) return;
+      message = data.connected ? "" : "Chưa kết nối Bambu Cloud.";
       receive(data, { initial });
-      while (!initial && data.moreEvents) {
-        data = await request({ action: "read", cursor,history:false });
-        if (gen !== generation) return;
-        receive(data);
-      }
-      pollFailures=0;pollRetryAt=0;
-      if (!streaming && !streamReconnectTimer && connected) startStream(gen);
-      if (!connected) {
-        message = "Chưa kết nối Bambu Cloud";
-        render();
+      let moreEvents = data.moreEvents;
+      while (!initial && moreEvents && isCurrent() && !controller.signal.aborted) {
+        const next = await request({ action: "read", cursor, history: false }, controller.signal);
+        if (!isCurrent() || controller.signal.aborted) return;
+        receive(next);
+        moreEvents = next.moreEvents;
       }
     } catch (error) {
-      if (gen === generation) {
-        pollFailures++;pollRetryAt=Date.now()+Math.min(60000,5000*2**Math.min(pollFailures-1,4));
-        message = error.message;
+      if (isCurrent()) message = controller.signal.aborted
+        ? "Lượt kiểm tra máy mất quá nhiều thời gian. Giữ dữ liệu lần trước."
+        : error.message;
+    } finally {
+      clearTimeout(timeout);
+      if (isCurrent()) {
+        const bound = snapshot.boundDevices;
+        const devices = Object.values(snapshot.devices);
+        nextPollAt = Date.now() + trackingInterval(bound ? devices.filter(d => bound.some(b => b.id === d.id)) : devices);
+        cancelPoll();
         render();
       }
-    } finally {
-      if (gen === generation){polling = false;if(updatePending)scheduleUpdateRead();}
     }
   }
-  async function startStream(gen) {
-    if (streaming || streamReconnectTimer || !connected || !navigator.onLine || !context().allowed) return;
-    streaming = true;
-    abort = new AbortController();
-    const signal = abort.signal;
-    let reconnectDelay=5000;
-    try {
-      const response = await api({ action: "stream" }, signal);
-      if (gen !== generation) return;
-      if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || "Chưa mở được luồng trạng thái");
-      }
-      if (!response.headers.get("content-type")?.includes("ndjson")) {
-        const data = await response.json();
-        message = data.busy
-          ? "Đang theo dõi từ phiên web khác"
-          : "Chờ trạng thái máy";
-        reconnectDelay=data.busy?30000:15000;
-        return;
-      }
-      const reader = response.body.getReader(),
-        decoder = new TextDecoder();
-      let tail = "";
-      while (!signal.aborted) {
-        const part = await reader.read();
-        if (part.done) break;
-        tail += decoder.decode(part.value, { stream: true });
-        if (tail.length > 1000000)
-          throw new Error("Luồng trạng thái không hợp lệ");
-        let pos;
-        while ((pos = tail.indexOf("\n")) >= 0) {
-          const line = tail.slice(0, pos);
-          tail = tail.slice(pos + 1);
-          if (!line) continue;
-          const data = JSON.parse(line);
-          if (gen !== generation) return;
-          if (data.kind === "error") throw new Error(data.error);
-          if (data.kind === "connected"){message = "Đã kết nối luồng máy";streamFailures=0;}
-          if (data.kind === "connecting") message = "Đang kết nối Bambu Cloud…";
-          if (data.kind === "update") scheduleUpdateRead();
-          render();
-        }
-      }
-    } catch (error) {
-      if (!signal.aborted && gen === generation) {
-        streamFailures++;reconnectDelay=Math.min(60000,5000*2**Math.min(streamFailures,4));
-        message = error.message;
-        render();
-      }
-    } finally {
-      if (gen === generation) {
-        streaming = false;
-        abort = null;
-        streamReconnectTimer=setTimeout(() => {
-          streamReconnectTimer=0;if (gen === generation && connected && context().allowed) startStream(gen);
-        }, reconnectDelay);
-      }
+  function applyTrackingPreference(enabled) {
+    if (trackingEnabled === enabled) return;
+    trackingEnabled = enabled;
+    cancelPoll();
+    nextPollAt = 0;
+    message = "";
+    if (!enabled) {
+      closeRequiredAlert();
+      document.querySelectorAll('.system-notification-popup[data-event-id^="printer:"]').forEach(closeSystemNotificationPopup);
+    } else {
+      void poll({ force: true });
     }
+    render();
+    renderPin();
+    pumpRequiredAlerts();
+  }
+  function openTrackingSettings() {
+    const ctx = context();
+    if (!ctx.allowed || !isWorkspaceOwner()) {
+      toast("Cài đặt theo dõi dành cho chủ xưởng đã đăng nhập.");
+      return;
+    }
+    const dialog = document.getElementById("printer-tracking-settings");
+    if (dialog.open) return;
+    const control = dialog.querySelector("input");
+    const status = dialog.querySelector("[role=status]");
+    const retry = dialog.querySelector("[data-tracking-retry]");
+    const close = dialog.querySelector("[data-tracking-close]");
+    const current = () => {
+      const next = context();
+      return next.allowed && next.workspace === ctx.workspace && next.user === ctx.user;
+    };
+    let confirmed = null;
+    let busy = false;
+    const load = async (enabled) => {
+      if (busy || !current()) return;
+      busy = true;
+      control.disabled = true;
+      retry.hidden = true;
+      status.textContent = enabled === undefined ? "Đang đọc cài đặt…" : "Đang lưu cài đặt…";
+      try {
+        const result = await request({ action: "tracking", enabled });
+        if (!current()) return;
+        if (typeof result.trackingEnabled !== "boolean") throw new Error("Chưa xác nhận được cài đặt.");
+        confirmed = result.trackingEnabled;
+        applyTrackingPreference(confirmed);
+        if (enabled !== undefined) {
+          try { localStorage.setItem(trackingSignalKey(), JSON.stringify({ enabled: confirmed, at: Date.now() })); } catch {}
+        }
+        status.textContent = confirmed ? "Đang bật cho cả xưởng." : "Đã tắt cho cả xưởng.";
+      } catch (error) {
+        if (!current()) return;
+        status.textContent = enabled === undefined ? "Chưa đọc được cài đặt. Hãy thử lại." : "Chưa lưu được cài đặt. Hãy thử lại.";
+        retry.hidden = enabled !== undefined;
+      } finally {
+        busy = false;
+        control.checked = confirmed === true;
+        control.disabled = confirmed === null || !current();
+      }
+    };
+    close.onclick = () => dialog.close();
+    retry.onclick = () => void load();
+    control.onchange = () => {
+      const enabled = control.checked;
+      control.checked = confirmed === true;
+      void load(enabled);
+    };
+    control.checked = false;
+    control.disabled = true;
+    dialog.showModal();
+    void load();
   }
   function reset(next) {
     closeRequiredAlert();requiredAlerts=new Map();acknowledgedAlertKeys=new Set();lastPrinterTransitions={};alertLockPending=false;alertBusy=false;alertStoreDirty=true;
     generation++;
-    clearTimeout(updateTimer);clearTimeout(streamReconnectTimer);updateTimer=0;streamReconnectTimer=0;updatePending=false;pollFailures=0;pollRetryAt=0;streamFailures=0;
-    abort?.abort();
-    abort = null;
-    streaming = false;
-    polling = false;
+    cancelPoll();
     scope = next;
     connected = false;
     cursor = 0;
     primed = false;
-    lastPoll = 0;
+    nextPollAt = 0;
+    trackingEnabled = null;
     snapshot = { devices: {} };
     events = [];
     historyRows = [];
@@ -601,7 +632,6 @@
         render();
       } else if (action === "connect") openConnection();
       else if (action === "retry") {
-        lastPoll = 0;
         void poll({ force: true });
       } else if (action === "pin") {
         pinned = !pinned;
@@ -631,7 +661,10 @@
       host.querySelector(".pm-connection"),
       !ctx.allowed
         ? "Đăng nhập để xem máy của xưởng."
-        : message || "Đang theo dõi khi web mở.",
+        : trackingEnabled === false ? "Theo dõi máy in đang tắt. Đang hiển thị dữ liệu đã ghi."
+          : polling ? "Đang kiểm tra máy…" : message || (nextPollAt
+            ? "Lượt kiểm tra dự kiến " + date(new Date(nextPollAt))
+            : "Đang chuẩn bị kiểm tra máy."),
     );
     for (const action of ["live", "history"])
       host
@@ -704,7 +737,7 @@
         card.querySelector(".pm-metrics"),
         `${d.percent ?? "—"}% · Layer ${d.layer ?? "—"}/${d.totalLayers ?? "—"} · Còn ${d.remainingMinutes === undefined ? "—" : time(d.remainingMinutes * 60000)} · Đầu ${d.nozzle ?? "—"}° / Bàn ${d.bed ?? "—"}°`,
       );
-      setText(card.querySelector(".pm-seen"), "Báo cáo: " + date(d.lastReport));
+      setText(card.querySelector(".pm-seen"), ["Ghi nhận " + date(d.lastReport), progressCheckLabel(d)].filter(Boolean).join(" · "));
       image(card.querySelector(".pm-machine-image"), modelImage(d.model));
       image(card.querySelector(".pm-job-image"), d.run?.thumbnail);
       const issueBox = card.querySelector(".pm-issues");
@@ -870,9 +903,10 @@
     const bar=panel.querySelector('.pm-progress');bar.hidden=!device;
     bar.setAttribute('aria-valuenow',String(device?.percent||0));bar.querySelector('i').style.width=(device?.percent||0)+'%';
     setText(panel.querySelector('.pm-detail-metrics'),device?`Layer ${device.layer??'—'}/${device.totalLayers??'—'} · Còn ${Number.isFinite(device.remainingMinutes)?time(device.remainingMinutes*60000):'—'} · Đầu ${device.nozzle??'—'}° / Bàn ${device.bed??'—'}°`:'');
-    const estimate=device&&['RUNNING','PREPARE'].includes(device.phase)&&!stale(device)&&device.online!==false&&!errors.length&&Number.isFinite(device.remainingMinutes)?new Date(Date.parse(device.lastReport)+device.remainingMinutes*60000).toISOString():null;
+    const estimatedAt = etaAt(device);
+    const estimate = device && !stale(device) && !errors.length && Number.isFinite(estimatedAt) ? new Date(estimatedAt) : null;
     const total=Number.isFinite(run.printingMs)&&Number.isFinite(run.pausedMs)?time(run.printingMs+run.pausedMs):'Chưa xác định';
-    const facts=[['Bắt đầu ghi nhận',run.startedObservedAt?date(run.startedObservedAt):run.firstObservedAt?date(run.firstObservedAt)+' (giữa mẻ)':'Chưa xác định'],['Kết thúc ghi nhận',date(run.endedObservedAt)],['Dự kiến xong',date(estimate)],['Thời gian in đã theo dõi',time(run.printingMs)],['Tạm dừng đã theo dõi',time(run.pausedMs)],['Tổng thời gian đã theo dõi',total]];
+    const facts=[['Bắt đầu ghi nhận',run.startedObservedAt?date(run.startedObservedAt):run.firstObservedAt?date(run.firstObservedAt)+' (giữa mẻ)':'Chưa xác định'],['Kết thúc ghi nhận',date(run.endedObservedAt)],['Dự kiến xong',date(estimate)],['Đối chiếu tiến độ',device ? progressCheckLabel(device) || 'Chưa đủ dữ liệu' : '—'],['Thời gian in đã theo dõi',time(run.printingMs)],['Tạm dừng đã theo dõi',time(run.pausedMs)],['Tổng thời gian đã theo dõi',total]];
     const factsNode=panel.querySelector('.pm-detail-facts');
     if(!factsNode.children.length)factsNode.innerHTML=facts.map(()=>'<div><dt></dt><dd></dd></div>').join('');
     facts.forEach(([label,value],i)=>{setText(factsNode.children[i].firstElementChild,label);setText(factsNode.children[i].lastElementChild,value);});
@@ -986,7 +1020,7 @@
         if(ov.firstElementChild===dialog)ov.querySelector('[autocomplete="one-time-code"]').value = "";
         if (action === "disconnect") {
           connected = false;
-          abort?.abort();
+          cancelPoll();
           message = "Đã ngắt liên kết. Lịch sử vẫn được giữ.";
         } else {
           connected = true;
@@ -1209,6 +1243,7 @@
   }
   window.PlatePrinterMonitor = {
     render:()=>{render();pumpRequiredAlerts();},
+    openSettings: openTrackingSettings,
     requiredAlert: enqueueRequiredAlert,
     voiceSettings: panel=>{const ctx=context();window.PlatePrinterVoice?.mount(panel,{scope:ctx.workspace+':'+ctx.user,allowed:ctx.allowed&&!!ctx.workspace,requestPreview:(data,signal)=>requestVoiceAudio({...data,isPreview:true},signal)});},
     openEvent: openEventMachine,
@@ -1239,6 +1274,7 @@
     ignoreEvent: (event) => ignore(event.printerId, event),
     receive,
   };
+  document.querySelectorAll("[data-printer-settings-icon]").forEach(node => { node.innerHTML = icon("settings"); });
   document.addEventListener(
     "keydown",
     (event) => {
@@ -1272,6 +1308,12 @@
     true,
   );
   window.addEventListener("storage", (event) => {
+    if (scope && event.key === trackingSignalKey()) {
+      try {
+        const { enabled } = JSON.parse(event.newValue || "{}");
+        if (typeof enabled === "boolean") applyTrackingPreference(enabled);
+      } catch {}
+    }
     if(scope&&event.key?.startsWith(alertPrefix())){alertStoreDirty=true;pumpRequiredAlerts();}
     if (event.key === key()) {
       try {
@@ -1289,23 +1331,21 @@
   });
   setInterval(tick, 1000);
   window.addEventListener("online", () => {
-    lastPoll = 0;
     tick();
   });
   window.addEventListener("offline", () => {
-    abort?.abort();
+    cancelPoll();
     message = "Mất mạng — giữ dữ liệu đã nhận.";
     render();
   });
   document.addEventListener("visibilitychange", () => {
     alertStoreDirty=true;
     if (!document.hidden) {
-      lastPoll = 0;
       tick();
       if(alertOverlay&&!alertOverlay.contains(document.activeElement))alertOverlay.querySelector('[data-alert-ack]')?.focus({preventScroll:true});
     }
   });
-  window.addEventListener("pagehide", () => {abort?.abort();closeRequiredAlert({restoreFocus:false});});
+  window.addEventListener("pagehide", () => {cancelPoll();closeRequiredAlert({restoreFocus:false});});
   // Window capture precedes the libraries' document-level selection shortcuts.
   // Escape dismisses this incident, never an underlying form or selection.
   window.addEventListener('keydown',event=>{

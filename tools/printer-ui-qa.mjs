@@ -40,8 +40,9 @@ async function seed(page,theme,alertDevices={}){await page.evaluate(({theme,aler
  for(const [id,patch] of Object.entries(alertDevices))devices[id]={...devices[id],...patch,run:{...devices[id].run,...patch.run},lastReport:now};
  window.pmFixture={connected:true,state:{devices},updatedAt:now,events:[],history:[{id:'run-0',data:{id:'run-0',deviceId:'machine-0',machineName:'Mỹ Mỹ',machineModel:'A1',fileName:'Flower_Coasters.3mf',firstObservedAt:now,startedObservedAt:null,endedObservedAt:null,printingMs:60000,pausedMs:30000,gap:true,result:'running',thumbnail:'https://qa.invalid/batch.png'},linked_models:[],links_revision:now}],moreHistory:false};window.pmReads=0;window.pmSaveFailure=false;window.pmAuthCalls=0;
  sb={auth:{getSession:async()=>({data:{session:{access_token:'qa-no-real-token'}}})}};
- window.fetch=async(url,options)=>{if(!String(url).includes('/bambu-monitor'))throw new Error('Blocked unrelated network request');const body=JSON.parse(options.body);if(body.action==='read'){pmReads++;window.pmLastOffset=Number(body.offset)||0;if(body.runId)return new Response(JSON.stringify({run:pmFixture.history[0]}),{headers:{'Content-Type':'application/json'}});if(body.offset)return new Response(JSON.stringify({...pmFixture,history:[],moreHistory:false}),{headers:{'Content-Type':'application/json'}});return new Response(JSON.stringify(pmFixture),{headers:{'Content-Type':'application/json'}});}if(body.action==='stream')return new Response('{"busy":true}',{headers:{'Content-Type':'application/json'}});if(body.action==='models'){if(pmSaveFailure)return new Response('{"error":"Mẻ đã đổi trên thiết bị khác. Giữ lựa chọn."}',{status:409,headers:{'Content-Type':'application/json'}});pmFixture.history[0].linked_models=body.models;return new Response('{"ok":true}',{headers:{'Content-Type':'application/json'}});}if(body.action==='connect'){pmAuthCalls++;await new Promise(resolve=>{window.pmFinishAuth=resolve});return new Response('{"error":"Đọc danh sách máy: Bambu từ chối yêu cầu · mã 987."}',{status:502,headers:{'Content-Type':'application/json'}});}throw new Error('Unexpected action '+body.action);};
+ window.fetch=async(url,options)=>{if(!String(url).includes('/bambu-monitor'))throw new Error('Blocked unrelated network request');const body=JSON.parse(options.body);if(body.action==='tracking'){if(typeof body.enabled==='boolean')pmFixture.trackingEnabled=body.enabled;return new Response(JSON.stringify({trackingEnabled:pmFixture.trackingEnabled!==false}),{headers:{'Content-Type':'application/json'}});}if(body.action==='read'||body.action==='sample'){pmReads++;window.pmLastOffset=Number(body.offset)||0;if(body.runId)return new Response(JSON.stringify({run:pmFixture.history[0]}),{headers:{'Content-Type':'application/json'}});if(body.offset)return new Response(JSON.stringify({...pmFixture,history:[],moreHistory:false}),{headers:{'Content-Type':'application/json'}});return new Response(JSON.stringify(pmFixture),{headers:{'Content-Type':'application/json'}});}if(body.action==='stream')return new Response('{"busy":true}',{headers:{'Content-Type':'application/json'}});if(body.action==='models'){if(pmSaveFailure)return new Response('{"error":"Mẻ đã đổi trên thiết bị khác. Giữ lựa chọn."}',{status:409,headers:{'Content-Type':'application/json'}});pmFixture.history[0].linked_models=body.models;return new Response('{"ok":true}',{headers:{'Content-Type':'application/json'}});}if(body.action==='connect'){pmAuthCalls++;await new Promise(resolve=>{window.pmFinishAuth=resolve});return new Response('{"error":"Đọc danh sách máy: Bambu từ chối yêu cầu · mã 987."}',{status:502,headers:{'Content-Type':'application/json'}});}throw new Error('Unexpected action '+body.action);};
  goPage('printer-monitor',{historyMode:'none'});
+ document.querySelector('[data-pm-action="retry"]')?.click();
  },{theme,alertDevices});await page.waitForFunction(()=>pmReads>0&&document.querySelectorAll('.pm-machine').length===6);}
 try{for(const profile of profiles)for(const theme of ['light','dark']){
  const context=await browser.newContext({viewport:{width:profile.width,height:profile.height},hasTouch:!!profile.touch,isMobile:!!profile.touch,reducedMotion:'reduce'}),page=await context.newPage(),errors=[];page.on('pageerror',error=>errors.push(error.message));await context.route(/^https?:/,route=>route.abort());
@@ -51,6 +52,33 @@ try{for(const profile of profiles)for(const theme of ['light','dark']){
  assert.equal(await page.locator('.page.active .production-mode').count(),3);assert.equal(await page.locator('#sidebar [data-sidebar-page="production"].active').count(),1);
  await page.waitForTimeout(250);const geometry=await page.evaluate(()=>({overflow:document.documentElement.scrollWidth>innerWidth+1,inside:[...document.querySelectorAll('.pm-machine')].every(el=>el.getBoundingClientRect().right<=innerWidth+1),touch:[...document.querySelectorAll('.pm-toolbar button')].filter(el=>el.getClientRects().length).every(el=>el.getBoundingClientRect().height>=44)}));assert.deepEqual(geometry,{overflow:false,inside:true,touch:true},'Native layout and touch targets');
  assert.ok(await page.evaluate(()=>{const cards=[...document.querySelectorAll('.pm-machine')].map(el=>el.getBoundingClientRect());return Math.abs(cards[0].top-cards[1].top)<1&&cards[1].left>=cards[0].right&&cards[2].top>=Math.max(cards[0].bottom,cards[1].bottom)&&[...document.querySelectorAll('.pm-machine')].every(el=>el.scrollWidth<=el.clientWidth+1);}), 'Two printers per row without overflowing cards on every viewport');
+ if([390,1280].includes(profile.width)){
+  await page.evaluate(()=>{
+    pmFixture.state.devices['machine-0'].progressCheck={expected:55,actual:45,difference:-10};
+    PlatePrinterMonitor.receive(pmFixture);
+  });
+  assert.match(await page.locator('.pm-machine[data-device="machine-0"] .pm-seen').textContent(),/Chậm hơn dự kiến · Thực tế 45% \/ Ước tính 55%/);
+  await page.evaluate(()=>PlatePrinterMonitor.openSettings());
+  const settings=page.getByRole('dialog',{name:'Cài đặt hệ thống'});
+  const toggle=settings.getByRole('switch',{name:'Theo dõi máy in'});
+  await settings.getByText('Đang bật cho cả xưởng.').waitFor();
+  assert.equal(await toggle.isChecked(),true);
+  const settingsGeometry=await settings.evaluate(el=>({right:el.getBoundingClientRect().right,viewport:innerWidth,touch:el.querySelector('label').getBoundingClientRect().height}));
+  assert.ok(settingsGeometry.right<=settingsGeometry.viewport && settingsGeometry.touch>=44,JSON.stringify(settingsGeometry));
+  await toggle.focus();await page.keyboard.press('Space');
+  await settings.getByText('Đã tắt cho cả xưởng.').waitFor();
+  assert.equal(await toggle.isChecked(),false);
+  await page.keyboard.press('Escape');
+  assert.match(await page.locator('.pm-connection').textContent(),/đang tắt/);
+  await page.locator('[data-pm-action="history"]').click();
+  assert.equal(await page.locator('.pm-run[data-run="run-0"]').count(),1,'History remains accessible while disabled');
+  await page.locator('[data-pm-action="live"]').click();
+  await page.evaluate(()=>PlatePrinterMonitor.openSettings());
+  await settings.getByText('Đã tắt cho cả xưởng.').waitFor();
+  assert.equal(await toggle.isChecked(),false);
+  await toggle.click();await settings.getByText('Đang bật cho cả xưởng.').waitFor();
+  await settings.getByRole('button',{name:'Đóng'}).click();
+ }
  await assertUniformCards(page);
  const rename=page.locator('.pm-machine[data-device="machine-0"] [data-pm-action="rename"]');
  assert.ok(await rename.evaluate(el=>{const s=getComputedStyle(el),r=el.getBoundingClientRect(),icon=el.querySelector('svg').getBoundingClientRect();return s.backgroundImage==='none'&&s.backgroundColor==='rgba(0, 0, 0, 0)'&&s.boxShadow==='none'&&r.width>=44&&r.height>=44&&Math.abs((r.left+r.right-icon.left-icon.right)/2)<.51&&Math.abs((r.top+r.bottom-icon.top-icon.bottom)/2)<.51;}),'Real printer rename action uses the centered bare icon primitive');

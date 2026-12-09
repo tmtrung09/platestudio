@@ -415,16 +415,21 @@
   không bắt buộc Bambu Connect/PrintPeek Windows. Giữ biệt danh/tiến độ/layer/
   thời gian; phân biệt error/warning/thông tin, Việt hóa kèm mã gốc.
 - Theo dõi trong Sản xuất / Plate & máy qua trang native `printer-monitor`, có
-  máy trực tiếp/lịch sử mẻ. Dùng Supabase hiện có theo phiên web, không tự cấp
+  trạng thái ghi nhận và lịch sử mẻ. Dùng Supabase hiện có theo phiên web, không tự cấp
   hosting 24/7 hoặc cam kết miễn phí ngoài hạn mức tài khoản.
-- Chỉ thu khi có web mở; đóng mọi phiên/mất mạng có thể tạo khoảng trống. Mở lại
-  không giả thời điểm bắt đầu/kết thúc hoặc sự kiện bỏ lỡ. Trung gian kết nối hữu
-  hạn tự nối lại, giữ state/chống trùng.
-- Gộp các thông báo telemetry đến dồn thành lượt đọc có giới hạn, giữ lượt đọc
-  tiếp cho cập nhật đến khi đang tải và đọc đủ cursor sự kiện. Lỗi đọc/kết nối
-  có backoff; phiên khác đang thu không bị tranh quyền liên tục. Không chạy
-  trước khi workspace sẵn sàng hoặc sau khi mất quyền/phiên. Giữ sự kiện và độ
-  kịp thời thông báo. Guard: `tools/printer-polling-qa.mjs`.
+- Chủ xưởng bật/tắt theo dõi máy in cho cả xưởng trong Hệ thống → Cài đặt hệ
+  thống trên desktop/mobile. Giữ lựa chọn trên server, mặc định bật cho
+  xưởng hiện có. Chỉ báo đã đổi sau xác nhận server; khi tắt, chặn lượt thu mới
+  và lượt ghi đang dở, giữ kết nối Bambu và lịch sử đã lưu.
+- Chỉ thu định kỳ khi web mở và workspace sẵn sàng. Giãn lượt kiểm tra theo
+  giờ hoàn thành ước tính từ Bambu, với khoảng cách tối thiểu 5 phút trên mỗi
+  xưởng, kể cả nhiều tab/thiết bị. Mỗi lượt ngắn gộp dữ liệu và sự kiện thành
+  một lần ghi; đóng luồng sau lượt thu và đọc đủ cursor sự kiện. Khoảng trống
+  không được suy thành thời điểm bắt đầu/kết thúc hoặc sự kiện đã bỏ lỡ.
+- Đối chiếu phần trăm thực tế với tiến độ tuyến tính từ phần trăm và thời gian
+  còn lại ở lượt trước của cùng mẻ đang in. Chỉ hiện khi có hai mốc đủ dữ liệu;
+  ghi rõ đây là ước tính và giữ giờ ghi nhận thực tế. Guards:
+  `tools/printer-polling-qa.mjs`, `tools/printer-sql-qa.mjs`, `tools/printer-api-qa.ts`.
 - Web chỉ ghim bảng trong web, không hứa overlay đè ứng dụng Windows. Phân biệt
   bộ thu/lưu dữ liệu, thông báo trong web, push ngoài web; không coi là cùng khả
   năng hoặc tự thêm dịch vụ để đổi phạm vi theo dõi.

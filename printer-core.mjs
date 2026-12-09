@@ -117,6 +117,9 @@ export function applyTelemetry(
       "taskId",
       "cloudTaskId",
       "subtaskId",
+      "etaObservedAt",
+      "percentObservedAt",
+      "progressCheck",
     ])
       delete state[key];
   }
@@ -230,8 +233,8 @@ export function applyTelemetry(
       run.endedObservedAt = at;
       run.result = phase === "FINISH" ? "finished" : "failed";
     } else if (phase === "IDLE" && oldActive) {
-      run.endedObservedAt = at;
-      run.result = "stopped";
+      run.endedObservedAt = continuous ? at : null;
+      run.result = continuous ? "stopped" : "unknown";
     }
     state.run = run;
     runs.push(run);
@@ -271,6 +274,24 @@ export function applyTelemetry(
   state.lastReport = at;
   return { state, events, runs };
 }
+export function comparePrinterProgress(previous, current) {
+  if (previous?.phase !== "RUNNING" || current?.phase !== "RUNNING" ||
+      !previous.run?.id || previous.run.id !== current.run?.id ||
+      !Number.isFinite(previous.percent) || !Number.isFinite(current.percent) ||
+      !(previous.remainingMinutes > 0)) {
+    return null;
+  }
+  const previousEtaAt = Date.parse(previous.etaObservedAt);
+  const previousProgressAt = Date.parse(previous.percentObservedAt);
+  if (!(Math.abs(previousEtaAt - previousProgressAt) <= 20000)) return null;
+  const elapsed = Date.parse(current.percentObservedAt) - previousProgressAt;
+  const remainingMs = previous.remainingMinutes * 60000 + previousEtaAt - previousProgressAt;
+  if (!(elapsed > 0 && elapsed <= 30 * 60000 && remainingMs > 0)) return null;
+  const expected = Math.round(previous.percent + (100 - previous.percent) *
+    Math.min(1, elapsed / remainingMs));
+  return { expected, actual: current.percent, difference: current.percent - expected };
+}
+
 export function applyPresence(previous, online, at) {
   if(typeof online!=='boolean')return {state:previous||null,events:[]};
   if (!previous) return { state: null, events: [] };

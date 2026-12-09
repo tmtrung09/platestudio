@@ -22,6 +22,73 @@ Deno.test('Bambu API: authenticated workspace boundary; readers cannot connect; 
  }finally{globalThis.fetch=original;}
 });
 
+Deno.test('Tracking is owner-controlled, and each sample batches incoming reports into one commit', async () => {
+  const original = globalThis.fetch;
+  Deno.env.set('SUPABASE_URL', 'https://qa.invalid');
+  Deno.env.set('SUPABASE_SERVICE_ROLE_KEY', 'qa-service-key');
+  const ws = '11111111-1111-4111-8111-111111111111';
+  const user = '22222222-2222-4222-8222-222222222222';
+  let enabled = true, owner = true, claim = true, online = false, claims = 0, mqttSessions = 0, commits = 0;
+  let connection: {sealed_session: unknown} | null = null;
+  let state: any = null;
+  globalThis.fetch = async (input: RequestInfo | URL, options?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    const data = options?.body ? JSON.parse(String(options.body)) : null;
+    const respond = (value: unknown) => new Response(JSON.stringify(value), {headers:{'Content-Type':'application/json'}});
+    if (path.endsWith('/auth/v1/user')) return respond({id:user});
+    if (path.endsWith('/workspaces')) {
+      if (options?.method === 'PATCH') enabled = data.printer_tracking_enabled;
+      return respond({owner_user_id: owner ? user : 'another-user', printer_tracking_enabled: enabled});
+    }
+    if (path.endsWith('/workspace_members')) return respond({permissions:['progress.view']});
+    if (path.endsWith('/user/login')) return respond({code:null, accessToken:'qa-opaque-bambu-token'});
+    if (path.endsWith('/my/preference')) return respond({code:null, uid:'12345'});
+    if (path.endsWith('/user/bind')) return respond({code:null,devices:online ? [{dev_id:'machine-a',online:true}] : []});
+    if (path.endsWith('/printer_cloud_connections')) {
+      if (options?.method === 'POST') connection = {sealed_session:data.sealed_session};
+      return respond(options?.method === 'GET' ? connection : null);
+    }
+    if (path.endsWith('/claim_printer_monitor')) { claims++; return respond(claim); }
+    if (path.endsWith('/commit_printer_monitor')) {
+      commits++;
+      state = {data:data.p_state};
+      return respond(null);
+    }
+    if (path.endsWith('/printer_monitor_states')) return respond(state);
+    if (path.endsWith('/printer_monitor_events') || path.endsWith('/printer_monitor_runs')) return respond([]);
+    throw new Error('Unexpected fixture request ' + path);
+  };
+  const mqtt: NonNullable<Parameters<typeof handle>[1]> = async (_connect, _session, _ids, onReport, _signal, options) => {
+    mqttSessions++;
+    await options?.onReady?.();
+    for (let i = 0; i < 15; i++) await onReport('machine-a', {print:{gcode_state:'IDLE', nozzle_temper:20+i}});
+  };
+  const call = (action: string, body = {}) => handle(new Request('https://edge.invalid', {
+    method:'POST', headers:{'Content-Type':'application/json',Authorization:'Bearer qa-user-jwt'},
+    body:JSON.stringify({workspaceId:ws,action,...body}),
+  }), mqtt);
+  try {
+    assert((await call('connect',{email:'qa@example.invalid',code:'123456'})).ok,'Fixture connection must save');
+    owner = false;
+    assert((await call('tracking',{enabled:false})).status === 403,'Reader cannot turn off the workshop');
+    owner = true;
+    const off = await call('tracking',{enabled:false});
+    assert(off.ok && (await off.json()).trackingEnabled === false,'Return the confirmed setting');
+    online = true;
+    assert((await call('sample')).ok && claims === 0 && mqttSessions === 0,'Do not claim or collect when disabled');
+    assert((await call('tracking',{enabled:true})).ok,'Owner can resume tracking');
+    claim = false;
+    assert((await call('sample')).ok && mqttSessions === 0,'A tab inside the cooldown reads only');
+    claim = true;
+    const sampled = await call('sample');
+    const result = await sampled.json();
+    assert(sampled.ok && commits === 1 && mqttSessions === 1,'15 reports produce one database commit');
+    assert(result.state.devices['machine-a'].nozzle === 34,'The committed snapshot keeps the latest report');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 Deno.test('Bambu connect accepts success envelopes with null code and preserves old connection on rejection',async()=>{
  const original=globalThis.fetch;Deno.env.set('SUPABASE_URL','https://qa.invalid');Deno.env.set('SUPABASE_SERVICE_ROLE_KEY','qa-service-key');
  const ws='11111111-1111-4111-8111-111111111111',user='22222222-2222-4222-8222-222222222222';let writes=0,preferenceCalls=0;

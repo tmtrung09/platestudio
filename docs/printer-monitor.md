@@ -5,9 +5,16 @@ không cần chạy PrintPeek, LAN, Bambu Connect hoặc cấp hosting 24/7.
 
 ## Sử dụng
 
-Sản xuất → Plate & máy → Máy trực tiếp. Chủ xưởng chọn Kết nối, dùng email đã
+Sản xuất → Plate & máy → Theo dõi máy. Chủ xưởng chọn Kết nối, dùng email đã
 liên kết với tài khoản Bambu, gửi mã và xác nhận. Chưa có kết nối/dữ liệu thì
 không tạo máy giả. Biệt danh lưu riêng trên thiết bị. Bảng ghim chỉ ở trong web.
+
+Hệ thống → Cài đặt hệ thống cho phép chủ xưởng bật hoặc tắt thu trạng thái cho
+cả xưởng. Khi bật và có web mở, mẻ còn tối đa 30 phút được kiểm tra khoảng mỗi
+5 phút, mẻ còn tối đa 2 giờ mỗi 10 phút, mẻ dài hơn mỗi 20 phút. Máy rảnh được
+kiểm tra mỗi 15 phút. Khi có hai lần ghi nhận của cùng mẻ đang in, phần trăm
+thực tế được so với ước tính tuyến tính dựa trên mốc trước. Khi tắt, lịch sử
+đã lưu vẫn xem được.
 
 Bấm thẻ hoặc tên máy để mở bảng chi tiết: ảnh mẻ, tiến độ/chỉ số, mốc thời gian
 đã ghi nhận, model đã ghép, lỗi/cảnh báo và diễn biến cùng ID mẻ. Mẻ lịch sử cũng
@@ -48,11 +55,11 @@ PrintPeek vẫn chưa được giải quyết.
 - MQTT TLS 8883 có xác minh chứng chỉ; chỉ subscribe topic report của các ID
   đã bind. Lệnh duy nhất là `pushall` (yêu cầu snapshot), tối đa mỗi máy 5 phút.
   API cloud đọc được kế thừa từ PrintPeek, không bảo đảm hợp đồng public ổn định.
-- Browser dùng POST NDJSON có Authorization header. Mỗi relay tối đa 85 giây,
-  rồi nối lại; lease DB giới hạn một producer/workspace, chặn producer hết hạn.
-  Các tab khác đọc state/events mỗi 5 giây và nhận luồng khi lease được nhả.
-  Lịch sử không tải lại ở nền khi không xem; đọc nền có ưu tiên thấp và giãn
-  tới 15 giây khi camera có ảnh đang chờ để không tranh tải với ảnh nhân viên.
+- Trình duyệt gửi một yêu cầu có Authorization cho mỗi lượt thu. Edge Function
+  nghe MQTT trong thời gian ngắn, gộp trạng thái/mẻ/sự kiện rồi ghi một giao
+  dịch. Lease và khoảng cách 5 phút áp dụng theo xưởng, kể cả khi mở nhiều
+  tab. Lịch sử chỉ tải khi khởi tạo hoặc xem; tác vụ nền có thể nhường tải cho
+  ảnh đang chờ của camera.
   Popup cùng trình duyệt dùng seen-ID và Web Locks để tránh trùng.
 - Đóng toàn bộ web/mất mạng có thể tạo khoảng trống; relay cuối có thể sống
   đến hết phiên ngắn của nó. Không có dịch vụ thu liên tục khi mọi web đã đóng.

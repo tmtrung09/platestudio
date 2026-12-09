@@ -1,2 +1,2 @@
 import {handle} from './api.ts'
-Deno.serve(handle)
+Deno.serve(req => handle(req))
