@@ -21,7 +21,14 @@ try{
       currentUser={id:'qa-owner'};activeWorkspace={workspace_id:'qa-workspace',owner_user_id:'qa-owner'};cloudReady=true;
       const copy=value=>JSON.parse(JSON.stringify(value));
       const value=(row,key)=>key.startsWith('data->>')?row.data[key.slice(7)]:row[key];
-      sb={from(){
+      sb={async rpc(name,args){
+        if(name!=='delete_confirmed_record'||args.collection!=='batch_reports'||!args.record_id||args.w!==cloudWorkspaceId())throw Error('Unscoped report delete');
+        const query=this.from(args.collection).delete().eq('workspace_id',args.w).eq('id',args.record_id);
+        if(args.only_uploading)query.eq('data->>status','uploading');
+        if(args.expected?.cutoff)query.lte('updated_at',args.expected.cutoff);
+        const {data,error}=await query.select('id');
+        return {data:data.length===1,error};
+      },from(){
         let op='read',patch=null,filters=[],single=false;
         const query={
           select(){return this;},limit(){return this;},order(){return this;},range(){return this;},

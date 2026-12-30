@@ -278,6 +278,11 @@
 - Cache, nháp và hàng chờ nghiệp vụ gắn với tài khoản và xưởng. Khi chuyển phiên,
   chỉ tải dữ liệu của phạm vi tương ứng. Hàng chờ cũ thiếu định danh được giữ trên
   máy để đối chiếu, không tự gửi vào phiên mới.
+- Chỉ ghi yêu cầu xoá theo ID được chọn trong thao tác nghiệp vụ của đúng xưởng.
+  Thiếu bản ghi trên máy, cache rỗng hoặc trang báo cáo tải một phần không được
+  tạo lệnh xoá. Giữ mốc đối chiếu để tải lại sau khi gửi hết hàng chờ. Máy chủ
+  chặn lệnh xoá suy ra từ phiên bản cũ. Guard: `tools/production-sync-qa.mjs`,
+  `tools/batch-upload-qa.mjs`.
 - Đồng bộ đơn thường, Plate và part áp dụng cùng giao dịch, kiểm tra revision và
   dùng lại request ID khi thử lại. Sửa các trường độc lập của đơn giữ cả hai thay
   đổi. Sửa cùng trường giữ bản trên máy để người dùng đối chiếu. Bản cũ không

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {chromium} from 'playwright-core';
 import {PGlite} from '@electric-sql/pglite';
-import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
+import {readdirSync,readFileSync,writeFileSync,mkdirSync} from 'node:fs';
 import {resolve,relative,extname} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {waitForAppReady} from './app-ready-qa.mjs';
@@ -35,7 +35,7 @@ create table workspaces(id uuid primary key,owner_user_id uuid);
 create table workspace_members(workspace_id uuid,user_id uuid,permissions jsonb,role text);
 create function auth.uid() returns uuid language sql stable as $$select nullif(current_setting('request.jwt.claim.sub',true),'')::uuid$$;
 create function auth.jwt() returns jsonb language sql stable as $$select '{}'::jsonb$$;
-create function is_workspace_owner(w uuid) returns boolean language sql stable security definer as $$select exists(select 1 from workspaces where id=w and owner_user_id=auth.uid())$$;
+create function is_workspace_owner(w uuid) returns boolean language sql stable security definer as $$select exists(select 1 from public.workspaces where id=w and owner_user_id=auth.uid())$$;
 create function is_custom_counter_account(w uuid) returns boolean language sql stable security definer as $$select false$$;
 grant usage on schema auth to authenticated,anon;
 insert into workspaces values ('${id.w}','${id.a}'),('${id.other}','${id.a}');
@@ -47,7 +47,7 @@ insert into workspace_members values ('${id.w}','${id.b}','["orders.manage","ass
   create policy qa_fixture_select on ${table} for select to authenticated using (is_workspace_owner(workspace_id) or workspace_id in (select workspace_id from workspace_members where user_id=auth.uid()));
   create policy qa_fixture_write on ${table} for all to authenticated using (is_workspace_owner(workspace_id) or workspace_id in (select workspace_id from workspace_members where user_id=auth.uid() and permissions ? 'orders.manage'));`);
   await db.exec('grant select on workspace_members to authenticated');
-  for(const migration of ['202610260001_workshop_swipe.sql','202610260002_workshop_swipe_legacy_delivery_guard.sql','202611020001_nonretryable_business_conflicts.sql','202611140001_production_sync.sql']){
+  for(const migration of ['202610260001_workshop_swipe.sql','202610260002_workshop_swipe_legacy_delivery_guard.sql','202611020001_nonretryable_business_conflicts.sql','202611140001_production_sync.sql',readdirSync('supabase/migrations').find(file=>file.endsWith('_confirmed_collection_deletes.sql'))]){
     await db.exec(readFileSync(resolve(root,'supabase/migrations',migration),'utf8'));
   }
 }
@@ -416,6 +416,51 @@ try{
    const state={orders:(await inspect('orders')).length,parts:(await inspect('plate_items')).length};
    assert.deepEqual(state,{orders:1,parts:3});
    return state;
+ });
+ await run('reject-legacy-and-unscoped-deletes',async(a,b)=>{
+   const [order]=await db.query("select updated_at::text as rev from orders where id='fixture-order'").then(r=>r.rows);
+   const remove=[{table:'orders',id:'fixture-order',revision:order.rev,data:null}];
+   const asUser=(sql,params=[],actor=id.a)=>db.transaction(async tx=>{
+     await tx.query("select set_config('request.jwt.claim.sub',$1,true)",[actor]);
+     await tx.exec('set local role authenticated');
+     return tx.query(sql,params);
+   });
+   for(const table of tables.filter(name=>name!=='models')){
+     await assert.rejects(asUser('delete from '+table+' where workspace_id=$1',[id.w]),{code:'42501'});
+   }
+   await assert.rejects(asUser('select commit_production_sync($1,$2,$3)',[id.w,randomUUID(),JSON.stringify(remove)]),{code:'PT409'});
+   assert.equal((await inspect('orders')).length,1);
+   const rpc="select delete_confirmed_record($1,$2,$3,$4,$5) as removed";
+   const [fil]=await inspect('filaments');
+   await assert.rejects(asUser(rpc,[id.w,'filaments',fil.id,JSON.stringify(fil),false],id.viewer),{code:'42501'});
+   await assert.rejects(asUser(rpc,[id.w,'filaments',fil.id,JSON.stringify({...fil,name:'stale'}),false]),{code:'PT409'});
+   await asUser(rpc,[id.other,'filaments',fil.id,JSON.stringify(fil),false]);
+   assert.equal((await inspect('filaments')).length,1);
+   await asUser(rpc,[id.w,'filaments',fil.id,JSON.stringify(fil),false]);
+   assert.equal((await inspect('filaments')).length,0);
+   for(const report of ['ready','uploading'])await db.query('insert into batch_reports(id,user_id,workspace_id,data) values($1,$2,$3,$4)',[report,id.a,id.w,JSON.stringify({id:report,status:report})]);
+   assert.equal((await asUser(rpc,[id.w,'batch_reports','ready',null,true])).rows[0].removed,false);
+   assert.equal((await asUser(rpc,[id.w,'batch_reports','uploading',JSON.stringify({cutoff:'2100-01-01'}),true])).rows[0].removed,false);
+   assert.equal((await asUser(rpc,[id.w,'batch_reports','uploading',null,true])).rows[0].removed,true);
+   assert.equal((await inspect('batch_reports')).length,1);
+   assert.equal((await asUser(rpc,[id.w,'batch_reports','ready',null,false])).rows[0].removed,true);
+   return {protected:true};
+ });
+ await run('missing-cache-pending-reload',async(a,b)=>{
+   await a.page.evaluate(()=>{
+     for(const key of [K.orders,K.plates,K.pitems,K.fils,K.projects,K.batchReports])localStorage.setItem(workspaceStorageKey(key),'[]');
+     localStorage.removeItem(workspaceStorageKey(K.operations));
+     scheduleCloudSync();clearTimeout(cloudSyncTimer);
+   });
+   await a.boot();
+   assert.ok(await a.page.evaluate(()=>missingCachedSettings.has('operations')));
+   assert.equal((await a.flush()).pending,0);
+   assert.deepEqual((await inspect('settings')).find(row=>row.id==='operations').values,operations);
+   assert.ok(!trace.some(step=>step.operation==='delete'));
+   assert.deepEqual(await Promise.all(['orders','plates','plate_items','filaments'].map(async key=>(await inspect(key)).length)),[1,1,2,1]);
+   await a.refresh('orders','plates','pitems','fils');
+   assert.deepEqual(await a.page.evaluate(()=>[orders.length,plates.length,pitems.length,fils.length]),[1,1,2,1]);
+   return {protected:true};
  });
  await run('offline-delete-reload',async(a,b)=>{
    a.page.once('dialog',dialog=>dialog.accept());

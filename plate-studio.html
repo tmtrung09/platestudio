@@ -6267,6 +6267,28 @@ function workspaceStorageKey(key){
 function activeCloudStorageScope(){
   return currentUser?.id&&cloudWorkspaceId()?encodeURIComponent(currentUser.id)+':'+encodeURIComponent(cloudWorkspaceId()):'';
 }
+const missingCachedSettings=new Set();
+function detectMissingWorkspaceCache(){
+  missingCachedSettings.clear();
+  if(!cloudSyncedSnapshot)return;
+  const records=getCloudCollections();
+  for(const key of ['models','orders','plates','pitems','projects','fils']){
+    const ids=new Set(records[key].map(row=>row.id));
+    if(cloudSyncedSnapshot[key]?.some(row=>!ids.has(row.id)))remoteRefreshTables.add(key);
+  }
+  // A missing settings key produces a default object with the same ID. Do not
+  // send that placeholder over the server's operations, trash or delivery data.
+  const settingsKeys={brands:K.brands,operations:K.operations,kiotviet:K.kiotViet,trash:K.trash,delivery_photo_hub:K.deliveryPhotoHub};
+  for(const {id} of cloudSyncedSnapshot.settings||[]){
+    const storage=settingsKeys[id];if(!storage)continue;
+    const value=ld(storage,null);
+    if(!value||typeof value!=='object'||Array.isArray(value)!==['brands','trash'].includes(id)){
+      missingCachedSettings.add(id);
+      remoteRefreshTables.add('settings');
+    }
+  }
+  if(remoteRefreshTables.size)remoteDataRefreshPending=true;
+}
 function activateCloudStorageScope(){
   const scope=activeCloudStorageScope();
   if(!scope||scope===cloudStorageScope)return;
@@ -6281,7 +6303,7 @@ function activateCloudStorageScope(){
   cloudSyncConflict=cloudProductionWrite?.conflict||null;
   cloudOutbox=ld(K.syncOutbox,[]);
   models=ld(K.models,[]);
-  fils=ld(K.fils,DEF_FILS);
+  fils=ld(K.fils,cloudSyncedSnapshot?.fils?.length?[]:DEF_FILS);
   projects=ld(K.projects,[]);
   orders=ld(K.orders,[]);
   plates=ld(K.plates,[]);
@@ -6302,6 +6324,7 @@ function activateCloudStorageScope(){
   localWorkspaceRefreshPending.clear();
   remoteRefreshTables.clear();
   remoteDataRefreshPending=false;
+  detectMissingWorkspaceCache();
   clearTimeout(cloudSyncTimer);clearTimeout(cloudRetryTimer);
   clearTimeout(orderDraftCloudTimer);clearTimeout(deliveryDraftCloudTimer);
   closeOrderFormWithoutSaving();
@@ -6358,13 +6381,43 @@ function queueOrderFieldPatch(order,before){
   else delete cloudOrderPatches[order.id];
   saveLocalValue(CLOUD_ORDER_PATCHES_KEY,cloudOrderPatches);
 }
+// Only a business action can put a deletion in this workspace's durable outbox.
+// A missing local row, even with a known server revision, is never a command.
+function queueConfirmedRemovals(groups){
+  if(!currentUser)return true;
+  if(!cloudReady||loadingCloud||!cloudSyncSession().current()){
+    toast('Chờ đồng bộ xong rồi thử lại.');return false;
+  }
+  const removals=[];
+  for(const [key,rows] of Object.entries(groups)){
+    for(const row of rows){
+      if(!row?.id)continue;
+      removals.push(productionCloudTables.has(key)?{key,id:row.id}:{key,id:row.id,expected:row});
+    }
+  }
+  if(!removals.length)return true;
+  const job={id:uid(),createdAt:new Date().toISOString(),attempts:0,removals};
+  try{
+    localStorage.setItem(workspaceStorageKey(K.syncOutbox),JSON.stringify([...cloudOutbox,job]));
+  }catch{
+    toast('Chưa lưu được yêu cầu xoá trên máy. Dữ liệu vẫn được giữ.');return false;
+  }
+  cloudOutbox.push(job);
+  return true;
+}
 function cloudCollectionChanges(key,snapshot){
   const previous=cloudSyncedSnapshot?.[key]||[];
   const fingerprints=new Map(previous.map(row=>[row.id,row.fingerprint]));
   const values=snapshot[key]||[],ids=new Set(values.map(row=>row.id));
+  const confirmed=new Set(cloudOutbox.flatMap(job=>job.removals||[]).filter(row=>row.key===key).map(row=>row.id));
+  const missing=previous.filter(row=>!ids.has(row.id));
+  if(key!=='batchReports'&&missing.some(row=>!confirmed.has(row.id))){
+    remoteRefreshTables.add(key);
+    remoteDataRefreshPending=true;
+  }
   return {
-    changed:values.filter(row=>fingerprints.get(row.id)!==cloudRecordFingerprint(row)),
-    deleted:key==='models'?[]:previous.filter(row=>!ids.has(row.id)).map(row=>row.id)
+    changed:values.filter(row=>!(key==='settings'&&missingCachedSettings.has(row.id))&&fingerprints.get(row.id)!==cloudRecordFingerprint(row)),
+    deleted:productionCloudTables.has(key)?missing.filter(row=>confirmed.has(row.id)).map(row=>row.id):[]
   };
 }
 function productionSyncChanges(snapshot){
@@ -6377,7 +6430,7 @@ function productionSyncChanges(snapshot){
       return {table:CLOUD_TABLES[key],id:data.id,revision:cloudProductionRevisions[key][data.id]??null,data,
         ...(purePatch?{patch:patch.patch,before:patch.before}:{}),...(restore&&!cloudProductionRevisions.orders[data.id]?{restore}:{})};
     });
-    return [...changes,...deleted.map(id=>({table:CLOUD_TABLES[key],id,revision:cloudProductionRevisions[key][id]??null,data:null}))];
+    return [...changes,...deleted.map(id=>({table:CLOUD_TABLES[key],id,revision:cloudProductionRevisions[key][id]??null,data:null,confirmedDelete:true}))];
   });
 }
 async function writeProductionCloudSnapshot(snapshot,session){
@@ -7189,11 +7242,15 @@ async function clearStaleBatchUploadReservations(rows){
   if(!ids.length)return new Set();
   // Recheck on the server: another device may have finalized since our read.
   const cutoff=new Date(Date.now()-BATCH_STALE_UPLOAD_MS).toISOString();
-  const {data:deleted,error}=await sb.from(CLOUD_TABLES.batchReports).delete()
-    .eq('workspace_id',cloudWorkspaceId()).in('id',ids)
-    .eq('data->>status','uploading').lte('updated_at',cutoff).select('id');
-  if(error){console.warn('Chưa dọn được phiếu upload ảnh bị treo',error);return new Set();}
-  const deletedIds=(deleted||[]).map(row=>row.id);
+  const session=cloudSyncSession(),deletedIds=[];
+  for(const id of ids){
+    const {data,error}=await session.client.rpc('delete_confirmed_record',{
+      w:session.workspace,collection:CLOUD_TABLES.batchReports,record_id:id,expected:{cutoff},only_uploading:true
+    });
+    if(session.client!==sb||session.workspace!==cloudWorkspaceId())return new Set();
+    if(error){console.warn('Chưa dọn được phiếu upload ảnh bị treo',error);break;}
+    if(data===true)deletedIds.push(id);
+  }
   deletedIds.forEach(id=>{batchReportCloudSnapshot.delete(id);batchReportCloudSaveQueue.delete(id);batchReportCloudDeletePending.delete(id);});
   invalidateFulfillmentCloudManualReports();
   if(deletedIds.length)console.info(`Đã dọn ${deletedIds.length} phiếu tải ảnh bị treo.`);
@@ -7820,11 +7877,11 @@ async function releaseReservedBatchReport(id,{onlyUploading=false}={}){
   batchReportCloudDeletePending.add(id);
   batchReportCloudSaveQueue.delete(id);
   while(batchReportCloudSaveRunning.has(id)) await new Promise(resolve=>setTimeout(resolve,20));
-  let request=sb.from(CLOUD_TABLES.batchReports).delete().eq('workspace_id',cloudWorkspaceId()).eq('id',id);
-  if(onlyUploading)request=request.eq('data->>status','uploading');
-  const {data:deleted,error}=await request.select('id');
+  const {data:deleted,error}=await sb.rpc('delete_confirmed_record',{
+    w:cloudWorkspaceId(),collection:CLOUD_TABLES.batchReports,record_id:id,expected:null,only_uploading:onlyUploading
+  });
   if(error) { batchReportCloudDeletePending.delete(id); console.warn('Không xoá được bản ghi ảnh đang tải',error); return false; }
-  if(onlyUploading&&!(deleted||[]).length){batchReportCloudDeletePending.delete(id);return false;}
+  if(onlyUploading&&deleted!==true){batchReportCloudDeletePending.delete(id);return false;}
   batchReportCloudSnapshot.delete(id);
   batchReportCloudSaveQueue.delete(id);
   invalidateFulfillmentCloudManualReports();
@@ -7978,6 +8035,7 @@ function refreshRemoteCloudTable(key,rows,rawRows=[]){
   else if(key==='plates'){plates=rows;saveLocalValue(K.plates,plates);}
   else if(key==='pitems'){pitems=rows;saveLocalValue(K.pitems,pitems);}
   else if(key==='settings'){
+    missingCachedSettings.clear();
     brands=rows.find(row=>row.id==='brands')?.values||[];
     operations=rows.find(row=>row.id==='operations')?.values||{qualityIssues:[],deliveries:[],deliveryBatches:[]};normalizeOperations();restoreDeliveryWorkspaceDraftFromCloud?.();restoreOrderDraftFromCloud?.();
     preserveKiotSalesBeforeRefresh();
@@ -8295,7 +8353,7 @@ async function loadCloudData(canCommit=()=>true) {
   }
   /* Reload thường: hỏi server một manifest rất nhỏ rồi chỉ nạp những bảng đã
      đổi. Bảng không đổi tiếp tục dùng localStorage đã dựng giao diện từ frame đầu. */
-  if(cachedManifest&&hasCompleteCloudCache(workspace)){
+  if(cachedManifest&&hasCompleteCloudCache(workspace)&&!remoteDataRefreshPending){
     try{
       const remoteManifest=await readCloudRemoteRevisions();
       if(remoteManifest.workspace===workspace){
@@ -8342,6 +8400,7 @@ async function loadCloudData(canCommit=()=>true) {
     saveLocalCollections();
     cloudSyncedSnapshot=cloudSnapshotFingerprints();
   } else {
+    missingCachedSettings.clear();
     models=remote.models; fils=remote.fils; projects=remote.projects;
     orders=remote.orders; plates=remote.plates; pitems=remote.pitems;
     needsCloudBatchSeed=false;
@@ -8392,37 +8451,6 @@ function wakeCloudOutbox(){
   cloudSyncTimer = setTimeout(processCloudOutbox, 280);
   setSyncState(`Chờ đồng bộ (${cloudOutbox.length})`);
 }
-async function legacySyncAllCloud(force=false) {
-  if(!currentUser || (!force && (!cloudReady || loadingCloud))) return;
-  if(cloudSyncing) return;
-  cloudSyncing = true;
-  setSyncState('Đang đồng bộ...');
-  try {
-    for (const [key, table] of Object.entries(CLOUD_TABLES)) {
-      if(key==='batchReports'||key==='models') continue;
-      const values = getCloudCollections()[key];
-      if(values.length) {
-        const rows = values.map(data => ({id:data.id, user_id:cloudWorkspaceOwnerId(), workspace_id:cloudWorkspaceId(), data, updated_at:new Date().toISOString()}));
-        // Không ép tên constraint: Supabase dùng primary key thực tế của bảng.
-        // Cách này tương thích cả schema cũ lẫn schema nâng cấp.
-        const { error } = await sb.from(table).upsert(rows);
-        if(error) throw error;
-        const ids = values.map(x=>x.id).filter(Boolean).map(x=>`"${String(x).replace(/"/g,'\\"')}"`).join(',');
-        const { error: pruneError } = await sb.from(table).delete().eq('workspace_id', cloudWorkspaceId()).not('id','in',`(${ids})`);
-        if(pruneError) throw pruneError;
-      } else {
-        const { error } = await sb.from(table).delete().eq('workspace_id', cloudWorkspaceId());
-        if(error) throw error;
-      }
-    }
-    lastCloudWriteAt = Date.now();
-    setSyncState('Đã đồng bộ', 'ok');
-  } catch(error) {
-    console.error('Cloud sync failed', error);
-    setSyncState('Lỗi đồng bộ', 'err');
-    toast('⚠️ Không thể đồng bộ: '+error.message, 5000);
-  } finally { cloudSyncing = false; }
-}
 function cloudSnapshot() {
   // Không giữ reference tới state đang hiển thị: thao tác tiếp theo sẽ vào lượt outbox mới.
   return JSON.parse(JSON.stringify(getCloudCollections()));
@@ -8444,32 +8472,6 @@ function refreshCloudSnapshotFingerprint(key){
   cloudSyncedSnapshot[key]=records.map(record=>({id:record.id,fingerprint:cloudRecordFingerprint(record)}));
 }
 function saveCloudOutbox() { saveLocalValue(K.syncOutbox, cloudOutbox); }
-async function legacyWriteCloudSnapshot(snapshot) {
-  cloudSyncing = true;
-  setSyncState('Đang đồng bộ...');
-  try {
-    for (const [key, table] of Object.entries(CLOUD_TABLES)) {
-      if(key==='batchReports'||key==='models') continue;
-      const values = snapshot[key] || [];
-      if(values.length) {
-        const now = new Date().toISOString();
-        const rows = values.map(data => ({id:data.id, user_id:cloudWorkspaceOwnerId(), workspace_id:cloudWorkspaceId(), data, updated_at:now}));
-        const { error } = await sb.from(table).upsert(rows);
-        if(error) throw error;
-        const ids = values.map(x=>x.id).filter(Boolean).map(x=>`"${String(x).replace(/"/g,'\\"')}"`).join(',');
-        const { error: pruneError } = await sb.from(table).delete().eq('workspace_id', cloudWorkspaceId()).not('id','in',`(${ids})`);
-        if(pruneError) throw pruneError;
-      } else {
-        const { error } = await sb.from(table).delete().eq('workspace_id', cloudWorkspaceId());
-        if(error) throw error;
-      }
-    }
-    lastCloudWriteAt = Date.now();
-  } finally {
-    cloudSyncing = false;
-  }
-}
-
 async function syncConfirmedModelDeletes(snapshot,session,requests){
   const present=new Set(snapshot.models.map(m=>m.id));
   const confirmed=new Map(requests.filter(m=>!present.has(m.id)).map(m=>[m.id,m]));
@@ -8488,7 +8490,7 @@ async function syncConfirmedModelDeletes(snapshot,session,requests){
     remoteDataRefreshPending=true;
   }
 }
-async function writeCloudSnapshot(snapshot,session=cloudSyncSession(),modelDeletes=[]) {
+async function writeCloudSnapshot(snapshot,session=cloudSyncSession(),modelDeletes=[],removals=[]) {
   cloudSyncing = true;
   setSyncState('Đang đồng bộ...');
   try {
@@ -8498,8 +8500,12 @@ async function writeCloudSnapshot(snapshot,session=cloudSyncSession(),modelDelet
     if(!session.current())return;
     for(const [key,table] of Object.entries(CLOUD_TABLES)){
       if(key==='batchReports'||productionCloudTables.has(key))continue;
-      const {changed,deleted}=cloudCollectionChanges(key,snapshot);
-      if(!changed.length&&!deleted.length)continue;
+      const {changed}=cloudCollectionChanges(key,snapshot);
+      const blocked=key==='settings'?missingCachedSettings:new Set();
+      const present=new Set(snapshot[key].map(row=>row.id).filter(id=>!blocked.has(id)));
+      const confirmed=removals.filter(row=>row.key===key&&!present.has(row.id)&&
+        (key==='projects'||key==='fils')&&row.expected?.id===row.id);
+      if(!changed.length&&!confirmed.length)continue;
       const finish=beginCloudActivityTask('Đồng bộ '+cloudActivityNames[key]);
       try{
         if(changed.length){
@@ -8520,16 +8526,17 @@ async function writeCloudSnapshot(snapshot,session=cloudSyncSession(),modelDelet
           }
         }
         if(!session.current())return;
-        if(deleted.length){
-          const {error}=await session.client.from(table).delete().eq('workspace_id',session.workspace).in('id',deleted);
+        const acknowledged=new Set(present);
+        for(const row of confirmed){
+          const {error}=await session.client.rpc('delete_confirmed_record',{
+            w:session.workspace,collection:table,record_id:row.id,expected:row.expected,only_uploading:false
+          });
           if(error)throw error;
+          if(!session.current())return;
+          acknowledged.add(row.id);
         }
-        if(!session.current())return;
-        const next=(snapshot[key]||[]).map(row=>({id:row.id,fingerprint:cloudRecordFingerprint(row)}));
-        if(key==='models'){
-          const present=new Set(next.map(row=>row.id));
-          next.push(...cloudSyncedSnapshot.models.filter(row=>!present.has(row.id)));
-        }
+        const next=snapshot[key].filter(row=>present.has(row.id)).map(row=>({id:row.id,fingerprint:cloudRecordFingerprint(row)}));
+        next.push(...(cloudSyncedSnapshot[key]||[]).filter(row=>!acknowledged.has(row.id)));
         cloudSyncedSnapshot[key]=next;
         saveCloudSyncBase();
       }finally{finish();}
@@ -8548,8 +8555,10 @@ async function processCloudOutbox() {
   clearTimeout(cloudRetryTimer);
   const queuedCount=cloudOutbox.length;
   try {
-    const modelDeletes=cloudOutbox.slice(0,queuedCount).flatMap(job=>job.modelDeletes||[]);
-    await writeCloudSnapshot(cloudSnapshot(),session,modelDeletes);
+    const pending=cloudOutbox.slice(0,queuedCount);
+    const modelDeletes=pending.flatMap(job=>job.modelDeletes||[]);
+    const removals=pending.flatMap(job=>job.removals||[]);
+    await writeCloudSnapshot(cloudSnapshot(),session,modelDeletes,removals);
     if(!session.current())return;
     // ACK of an earlier retry must not discard edits made after its request was prepared.
     if(productionSyncChanges(cloudSnapshot()).length){
@@ -10271,6 +10280,7 @@ function deleteFil(id) {
   const f = fils.find(x=>x.id===id);
   if (!f) return;
   if (!confirm(`Xoá màu "${f.name}" (${f.brand})?`)) return;
+  if(!queueConfirmedRemovals({fils:[f]}))return;
   fils = fils.filter(x=>x.id!==id);
   sv(K.fils, fils);
   renderFilaments();
@@ -10366,6 +10376,7 @@ function deleteSelectedFils() {
   const inUse = plates.filter(pl=>selectedFilIds.has(pl.filamentId)).length;
   const warn = inUse ? `\n⚠️ ${inUse} plate đang dùng các màu này.` : '';
   if(!confirm(`Xoá ${selectedFilIds.size} màu nhựa đã chọn?${warn}`)) return;
+  if(!queueConfirmedRemovals({fils:fils.filter(f=>selectedFilIds.has(f.id))}))return;
   fils = fils.filter(f=>!selectedFilIds.has(f.id));
   selectedFilIds.clear(); filSelectionMode=false;
   sv(K.fils, fils);
@@ -10379,6 +10390,7 @@ function deleteFilBrand(brand) {
   const inUse = plates.filter(pl=>idSet.has(pl.filamentId)).length;
   const warn = inUse ? `\n⚠️ ${inUse} plate đang dùng các màu của hãng này.` : '';
   if (!confirm(`Xoá toàn bộ ${brandFils.length} màu của hãng "${brand}"?${warn}`)) return;
+  if(!queueConfirmedRemovals({fils:brandFils}))return;
   fils = fils.filter(f=>f.brand!==brand);
   selectedFilIds.forEach(id=>{ if(idSet.has(id)) selectedFilIds.delete(id); });
   sv(K.fils, fils);
@@ -12213,6 +12225,7 @@ function savePlate() {
 
 function deletePlate(id) {
   if (!confirm('Xoá Plate này và tất cả part bên trong?')) return;
+  if(!queueConfirmedRemovals({plates:plates.filter(p=>p.id===id),pitems:pitems.filter(pi=>pi.plateId===id)}))return;
   plates = plates.filter(x=>x.id!==id);
   pitems = pitems.filter(x=>x.plateId!==id);
   sv(K.plates,plates); sv(K.pitems,pitems);
@@ -13422,6 +13435,7 @@ function saveEditOrder() {
   if(itemsChanged && editOrderHasProductionProgress()) {
     toast('Order đã có tiến độ in; chưa thể thay đổi sản phẩm để tránh sai số lượng trên plate.'); return;
   }
+  if(itemsChanged&&!queueConfirmedRemovals({pitems:pitems.filter(pi=>pi.orderId===o.id)}))return;
   const before={...o};
   o.note       = document.getElementById('eo-note').value.trim();
   o.projectId  = document.getElementById('eo-proj').value || null;
@@ -13506,6 +13520,7 @@ function saveProject() {
 function deleteProject(id) {
   const p = projects.find(x=>x.id===id); if(!p) return;
   if (!confirm(`Xoá project "${p.name}"?\n(Order và Plate gắn với project sẽ không bị xoá)`)) return;
+  if(!queueConfirmedRemovals({projects:[p]}))return;
   projects = projects.filter(x=>x.id!==id);
   sv(K.projects, projects);
   renderProjects();
@@ -19101,6 +19116,7 @@ function deleteFulfillmentOrderConfirmed(orderId){
   if(!requirePermission('orders.manage','xóa đơn hàng'))return;
   const order=rawOrder(orderId);if(!order)return;
   if(openCustomOrderForDeletion(order))return;
+  if(!queueConfirmedRemovals({orders:[order],pitems:pitems.filter(pi=>pi.orderId===orderId)}))return;
   orders=orders.filter(o=>o.id!==orderId);
   pitems=pitems.filter(item=>item.orderId!==orderId);
   sv(K.orders,orders);sv(K.pitems,pitems);closeActionDialog();
@@ -23647,6 +23663,7 @@ function deleteOrder(orderId, fromProjectDetail) {
   if(!requirePermission('orders.manage','xoá đơn hàng'))return;
   if(openCustomOrderForDeletion(rawOrder(orderId)))return;
   if (!confirm('Xoá toàn bộ đơn này? Các part đã phân bổ vào plate cũng sẽ bị xoá.')) return;
+  if(!queueConfirmedRemovals({orders:orders.filter(o=>o.id===orderId),pitems:pitems.filter(pi=>pi.orderId===orderId)}))return;
   orders = orders.filter(o => o.id !== orderId);
   pitems = pitems.filter(pi => pi.orderId !== orderId);
   sv(K.orders, orders); sv(K.pitems, pitems);
