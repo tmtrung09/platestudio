@@ -6364,7 +6364,7 @@ function cloudCollectionChanges(key,snapshot){
   const values=snapshot[key]||[],ids=new Set(values.map(row=>row.id));
   return {
     changed:values.filter(row=>fingerprints.get(row.id)!==cloudRecordFingerprint(row)),
-    deleted:previous.filter(row=>!ids.has(row.id)).map(row=>row.id)
+    deleted:key==='models'?[]:previous.filter(row=>!ids.has(row.id)).map(row=>row.id)
   };
 }
 function productionSyncChanges(snapshot){
@@ -8399,7 +8399,7 @@ async function legacySyncAllCloud(force=false) {
   setSyncState('Đang đồng bộ...');
   try {
     for (const [key, table] of Object.entries(CLOUD_TABLES)) {
-      if(key==='batchReports') continue;
+      if(key==='batchReports'||key==='models') continue;
       const values = getCloudCollections()[key];
       if(values.length) {
         const rows = values.map(data => ({id:data.id, user_id:cloudWorkspaceOwnerId(), workspace_id:cloudWorkspaceId(), data, updated_at:new Date().toISOString()}));
@@ -8449,7 +8449,7 @@ async function legacyWriteCloudSnapshot(snapshot) {
   setSyncState('Đang đồng bộ...');
   try {
     for (const [key, table] of Object.entries(CLOUD_TABLES)) {
-      if(key==='batchReports') continue;
+      if(key==='batchReports'||key==='models') continue;
       const values = snapshot[key] || [];
       if(values.length) {
         const now = new Date().toISOString();
@@ -8470,12 +8470,31 @@ async function legacyWriteCloudSnapshot(snapshot) {
   }
 }
 
-async function writeCloudSnapshot(snapshot,session=cloudSyncSession()) {
+async function syncConfirmedModelDeletes(snapshot,session,requests){
+  const present=new Set(snapshot.models.map(m=>m.id));
+  const confirmed=new Map(requests.filter(m=>!present.has(m.id)).map(m=>[m.id,m]));
+  if(confirmed.size){
+    const {error}=await session.client.rpc('delete_confirmed_models',{
+      p_workspace_id:session.workspace,p_models:[...confirmed.values()]
+    });
+    if(error)throw error;
+    if(!session.current())return;
+    cloudSyncedSnapshot.models=cloudSyncedSnapshot.models.filter(row=>!confirmed.has(row.id));
+    saveCloudSyncBase();
+  }
+  // Keep missing fingerprints until a server read after pending writes drain.
+  if(cloudSyncedSnapshot.models.some(row=>!present.has(row.id))){
+    remoteRefreshTables.add('models');
+    remoteDataRefreshPending=true;
+  }
+}
+async function writeCloudSnapshot(snapshot,session=cloudSyncSession(),modelDeletes=[]) {
   cloudSyncing = true;
   setSyncState('Đang đồng bộ...');
   try {
     if(!session.current()||!cloudSyncedSnapshot)throw Error('Chưa có mốc đối chiếu của phiên hiện tại');
     await writeProductionCloudSnapshot(snapshot,session);
+    if(session.current())await syncConfirmedModelDeletes(snapshot,session,modelDeletes);
     if(!session.current())return;
     for(const [key,table] of Object.entries(CLOUD_TABLES)){
       if(key==='batchReports'||productionCloudTables.has(key))continue;
@@ -8506,7 +8525,12 @@ async function writeCloudSnapshot(snapshot,session=cloudSyncSession()) {
           if(error)throw error;
         }
         if(!session.current())return;
-        cloudSyncedSnapshot[key]=(snapshot[key]||[]).map(row=>({id:row.id,fingerprint:cloudRecordFingerprint(row)}));
+        const next=(snapshot[key]||[]).map(row=>({id:row.id,fingerprint:cloudRecordFingerprint(row)}));
+        if(key==='models'){
+          const present=new Set(next.map(row=>row.id));
+          next.push(...cloudSyncedSnapshot.models.filter(row=>!present.has(row.id)));
+        }
+        cloudSyncedSnapshot[key]=next;
         saveCloudSyncBase();
       }finally{finish();}
     }
@@ -8524,7 +8548,8 @@ async function processCloudOutbox() {
   clearTimeout(cloudRetryTimer);
   const queuedCount=cloudOutbox.length;
   try {
-    await writeCloudSnapshot(cloudSnapshot(),session);
+    const modelDeletes=cloudOutbox.slice(0,queuedCount).flatMap(job=>job.modelDeletes||[]);
+    await writeCloudSnapshot(cloudSnapshot(),session,modelDeletes);
     if(!session.current())return;
     // ACK of an earlier retry must not discard edits made after its request was prepared.
     if(productionSyncChanges(cloudSnapshot()).length){
@@ -11275,13 +11300,38 @@ async function saveModel() {
   }
 }
 
+function removeConfirmedModels(ids){
+  const removed=models.filter(m=>ids.has(m.id));
+  if(!removed.length)return false;
+  const remaining=models.filter(m=>!ids.has(m.id));
+  if(currentUser){
+    if(!cloudReady||loadingCloud||!cloudSyncSession().current()){
+      toast('Chờ đồng bộ xong rồi thử xoá lại.');return false;
+    }
+    // Persist the exact selection before changing the cache, including offline.
+    const job={id:uid(),createdAt:new Date().toISOString(),attempts:0,modelDeletes:removed};
+    try{
+      localStorage.setItem(workspaceStorageKey(K.syncOutbox),JSON.stringify([...cloudOutbox,job]));
+      localStorage.setItem(workspaceStorageKey(K.models),JSON.stringify(lightLocalValue(K.models,remaining)));
+    }catch(error){
+      saveCloudOutbox();
+      toast('Không đủ chỗ lưu yêu cầu xoá. Model vẫn được giữ.');return false;
+    }
+    cloudOutbox.push(job);
+    cloudLocalEditVersion++;
+    if(!cloudSyncConflict)wakeCloudOutbox();
+  }else saveLocalValue(K.models,remaining);
+  models=remaining;
+  commitSystemUndoCheckpoint?.();
+  scheduleAutomaticBackup?.();
+  return true;
+}
 function deleteModel(id) {
   if(!requirePermission('models.manage','xoá Model'))return;
   const m = models.find(x=>x.id===id); if(!m) return;
   if(!confirm(`Xóa model “${m.name}”? Hành động này không thể hoàn tác.`)) return;
+  if(!removeConfirmedModels(new Set([id])))return;
   closeDialog('dlg-mv');
-  models = models.filter(x=>x.id!==id);
-  sv(K.models, models);
   recordAudit('delete','Model',m.name,{modelId:id});
   renderModels();
   toast('Đã xoá model');
@@ -11304,9 +11354,11 @@ function updateModelSelectionControls() {
 function toggleModelSelectionMode() { modelSelectionMode=!modelSelectionMode; selectedModelIds.clear(); renderModels(); }
 function toggleModelSelected(id) { selectedModelIds.has(id) ? selectedModelIds.delete(id) : selectedModelIds.add(id); renderModels(); }
 function deleteSelectedModels() {
+  if(!requirePermission('models.manage','xoá Model'))return;
   if(!selectedModelIds.size || !confirm(`Xóa ${selectedModelIds.size} model đã chọn?`)) return;
-  models=models.filter(m=>!selectedModelIds.has(m.id)); selectedModelIds.clear(); modelSelectionMode=false;
-  sv(K.models,models); renderModels(); toast('Đã xóa các model đã chọn');
+  if(!removeConfirmedModels(selectedModelIds))return;
+  selectedModelIds.clear(); modelSelectionMode=false;
+  renderModels(); toast('Đã xóa các model đã chọn');
 }
 function getModelPrintHistory(modelId) {
   return operationalBatchReportSource().filter(isOperationalBatchReport).flatMap(r=>{

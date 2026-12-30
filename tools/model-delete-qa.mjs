@@ -1,0 +1,34 @@
+import {PGlite} from '@electric-sql/pglite';
+import {readFileSync,readdirSync} from 'node:fs';
+import assert from 'node:assert/strict';
+
+const db=new PGlite();
+const w='00000000-0000-0000-0000-000000000001';
+const path='supabase/migrations/';
+const migration=readdirSync(path).find(n=>n.endsWith('_explicit_model_deletes.sql'));
+await db.exec(`
+  create role authenticated;
+  create role anon;
+  create schema auth;
+  create function auth.uid() returns uuid language sql as $$select '${w}'::uuid$$;
+  create function is_workspace_owner(uuid) returns boolean language sql as $$select false$$;
+  create function is_custom_counter_account(uuid) returns boolean language sql as $$select false$$;
+  create table workspace_members(workspace_id uuid,user_id uuid,role text,permissions jsonb);
+  create table models(workspace_id uuid,id text primary key,data jsonb);
+  grant delete on models to anon,authenticated;
+  insert into models values ('${w}','a','{"id":"a"}'),('${w}','b','{"id":"b","revision":2}'),(null,'c','{"id":"c"}');
+  insert into workspace_members values ('${w}','${w}','staff','[]');
+`);
+await db.exec(readFileSync(path+migration,'utf8'));
+const remove=rows=>db.query('select delete_confirmed_models($1,$2)',[w,JSON.stringify(rows)]);
+await db.exec('set role authenticated');
+await assert.rejects(db.exec('delete from models'),{code:'42501'});
+await assert.rejects(remove([{id:'a'}]),{code:'42501'});
+await db.exec(`reset role;update workspace_members set permissions='["models.manage"]';set role authenticated`);
+await assert.rejects(remove([{id:'a'},{id:'b'}]),{code:'PT409'});
+await remove([{id:'a'},{id:'c'}]);
+await remove([{id:'a'}]);
+await db.exec('reset role');
+assert.deepEqual((await db.query('select id from models order by id')).rows,[{id:'b'},{id:'c'}]);
+await db.close();
+console.log('PASS confirmed model deletes');

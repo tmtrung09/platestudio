@@ -88,6 +88,24 @@ try{
       const revisionBefore=await readCloudRemoteRevisions();countValue=4;const revisionAfter=await readCloudRemoteRevisions();
       check('deletion detected even when newest timestamp unchanged',revisionBefore.revisions[0][1]!==revisionAfter.revisions[0][1]);
       clearTimeout(remoteRefreshWatchTimer);clearTimeout(cloudRefreshTimer);clearTimeout(cloudRemoteReconcileTimer);
+      cloudReady=true;loadingCloud=false;cloudSyncing=false;cloudOutbox=[];
+      activateCloudStorageScope();
+      const library=Array.from({length:352},(_,i)=>({id:'qa-'+i,name:'Model '+i}));
+      models=library;cloudSyncedSnapshot=cloudSnapshotFingerprints();
+      const calls=[];
+      sb={rpc:async(name,args)=>{calls.push([name,args]);return {error:null};}};
+      for(const cache of [[],library.slice(2)]){
+        models=cache;
+        prepare();
+        await writeCloudSnapshot(cloudSnapshot());
+        check('partial cache schedules refill without deleting',!calls.length&&remoteRefreshTables.has('models')&&cloudSyncedSnapshot.models.length===352);
+      }
+      models=library;cloudOutbox=[];
+      check('confirmed removal saved',removeConfirmedModels(new Set(['qa-2','qa-8'])));
+      const jobs=JSON.parse(localStorage.getItem(workspaceStorageKey(K.syncOutbox)));
+      models.push(library[2]);
+      await writeCloudSnapshot(cloudSnapshot(),cloudSyncSession(),jobs.flatMap(job=>job.modelDeletes));
+      check('only confirmed, still absent models go through RPC',calls.length===1&&calls[0][0]==='delete_confirmed_models'&&calls[0][1].p_models.length===1&&calls[0][1].p_models[0].id==='qa-8'&&cloudSyncedSnapshot.models.length===351);
       return results;
     },theme);
     for(const r of results)assert.equal(r.ok,true,`${width}/${theme}: ${r.name}`);

@@ -264,6 +264,9 @@
   bảo trì phụ không chặn hoặc đưa giao diện đã mở về đăng nhập. Tác vụ nền chỉ
   chạy sau khi phiên mở xong; kết quả phiên cũ không áp dụng sang tài khoản/xưởng
   mới. Giữ nháp/hàng chờ và quyền server. Guard: `tools/cloud-startup-qa.mjs`.
+- Chỉ xoá model trên cloud theo danh sách đã xác nhận trong đúng xưởng. Cache thiếu,
+  rỗng hoặc lỗi phải tải lại sau khi xử lý hàng chờ. Chặn lệnh xoá trực tiếp từ
+  tab cũ và giữ model đã được thiết bị khác sửa. Guard: `tools/cloud-sync-qa.mjs`.
 - Realtime không ghi đè mù local. Bản ghi có ID ổn định, revision/mốc server, cập
   nhật có điều kiện, tombstone và idempotency key. Offline lưu outbox bền vững,
   retry an toàn, có trạng thái chờ/lỗi/xung đột.
