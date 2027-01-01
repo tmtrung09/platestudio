@@ -326,6 +326,17 @@
 
 ## Không gian Sản xuất
 
+### Liên thông Điều phối xưởng
+
+- Chủ xưởng liên kết model và biến thể với một file trong thư viện model chuẩn.
+  Tên file xác định liên kết. Mỗi yêu cầu chốt phiên bản nội dung để không dùng
+  nhầm bản sửa. File đổi tên hoặc mất cần chọn lại.
+- Người có quyền xếp plate có thể yêu cầu tính phương án cho nguyên bộ.
+  Một file đủ một thành phẩm. Từ Cần in chỉ tính phần chưa xếp đủ bộ, giữ
+  luồng chọn part nếu thiếu lẻ. Phương án không tự đặt lịch, trừ tồn hay tính đạt.
+- Đồng bộ danh mục, yêu cầu và kết quả theo workspace. Giữ file, G-code và
+  thông tin xác thực máy điều phối tại xưởng. Gửi lại cùng mã không tạo mẻ thứ hai.
+
 ### Điều hướng và nhu cầu in
 
 - Hợp nhất Tiến độ in, Plate in, Nhắc part thiếu, Cần in lại trong Sản xuất:

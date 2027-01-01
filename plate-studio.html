@@ -4977,6 +4977,7 @@ body.staff-report-mode .platedio-mobile-brand{display:none!important}
 <script src="assets/app/mobile-routes.js?v=__DEPLOY_REVISION__" defer></script>
 <script src="assets/app/mobile-workspace.js?v=__DEPLOY_REVISION__" defer></script>
 <script src="assets/custom-orders/care-notifications.js?v=__DEPLOY_REVISION__" defer></script>
+<link rel="stylesheet" href="assets/workshop-proposals.css?v=__DEPLOY_REVISION__">
 </head>
 <body>
 <div id="platedio-startup" role="status" aria-live="polite" aria-busy="true"><div class="ps-loading-composition"><div class="loading-art" aria-hidden="true">
@@ -9286,6 +9287,8 @@ function productionNeedCard(row){
     action=productionCan('plates.plan')&&row.parts.some(part=>part.unplanned>0)?`<button class="btn btn-ac btn-sm" onclick="planProductionNeed('${encodeURIComponent(row.id)}')">Sắp vào máy</button>`:'';
     if(productionCan('progress.view'))action+=`<button class="btn btn-ghost btn-sm" onclick="showProductionNeedProgress('${encodeURIComponent(row.id)}')">Xem tiến độ</button>`;
   }
+  if(currentUser&&canAccess('plates.plan')&&row.model&&!row.blockedQcQty&&['order','outside'].includes(row.type)&&row.parts.some(p=>p.unplanned>0))
+    action+='<button type="button" class="btn btn-ghost btn-sm" onclick="openWorkshopProposals(null,this.closest(&quot;[data-production-need]&quot;).dataset.productionNeed)">Tính tại xưởng</button>';
   return `<article class="production-need-card" data-production-need="${esc(row.id)}"><header>${thumb}<div><div class="production-need-origins">${row.origins.map(origin=>`<span data-origin="${origin}">${labels[origin]}</span>`).join('')}</div><h3>${esc(row.title)}</h3>${row.variantName?`<small>${esc(row.variantName)}</small>`:''}</div></header>${body}<footer>${action}</footer></article>`;
 }
 function renderProductionNeeds(hostId='reminders-page'){
@@ -9301,6 +9304,7 @@ function renderProductionNeeds(hostId='reminders-page'){
   document.getElementById('cnt-reminders')?.replaceChildren(document.createTextNode(String(all.length)));
   document.getElementById('cnt-inventory')?.replaceChildren(document.createTextNode(String(all.filter(row=>row.type==='stock').length)));
   host.querySelector('.production-needs-meta').innerHTML=`<span>${rows.length} việc${visible.length<rows.length?` · đang hiện ${visible.length}`:''}</span>${productionCan('kiot.import')?`<button class="btn btn-ghost btn-sm" ${kiotViet.inventoryAiLoading?'disabled':''} onclick="analyzeKiotInventory()">${appIcon('progress')}${kiotViet.inventoryAiLoading?'Đang phân tích tồn':'Phân tích tồn'}</button>`:''}`;
+  if(currentUser&&canAccess('plates.plan'))host.querySelector('.production-needs-meta').insertAdjacentHTML('beforeend','<button class="btn btn-ghost btn-sm" onclick="openWorkshopProposals()">Điều phối xưởng</button>');
   host.querySelector('.production-needs-list').innerHTML=visible.map(productionNeedCard).join('')||'<div class="empty">Không có việc khớp lựa chọn.</div>';
   host.querySelector('.production-needs-more').hidden=visible.length>=rows.length;
 }
@@ -11594,6 +11598,7 @@ function viewModel(id) {
   const ov = document.getElementById('dlg-mv');
   ov.innerHTML = `<div class="dlg wide model-detail-dlg model-detail-theme-${theme.key}" style="--model-accent:${theme.accent};--model-soft:${theme.soft};${theme.art?`--model-art:url('${theme.art}')`:''}" onclick="event.stopPropagation()">
     <div class="dlg-title model-detail-title"><span>${esc(m.name)}</span><button type="button" class="model-detail-close" onclick="closeDialog('dlg-mv')" aria-label="Đóng thông tin model" title="Đóng">×</button></div>
+    ${currentUser&&canAccess('plates.plan')?'<button type="button" class="btn btn-ghost btn-sm" onclick="openWorkshopProposals(viewingModelId)">Cấu hình sản xuất · 3MF</button>':''}
     ${m.cats?.length ? `<div style="margin-bottom:8px">${m.cats.map(c=>`<span class="badge bg-gray" style="margin-right:4px">${esc(c)}</span>`).join('')}</div>` : ''}
     ${m.desc ? `<p style="font-size:13px;color:var(--t2);margin-bottom:12px">${esc(m.desc)}</p>` : ''}
     ${(m.images?.length||kiotReferenceImages.length) ? `<section class="model-detail-images"><div class="model-detail-images-title">Ảnh tham khảo <span>MakerWorld ưu tiên · KiotViet bổ sung</span></div><div class="img-row model-detail-image-strip">${(m.images||[]).map(src=>`<div class="img-th"><img src="${esc(src)}" alt="Ảnh model ${esc(m.name)}" loading="lazy" onerror="this.parentElement.remove()"/></div>`).join('')}${kiotReferenceImages.map(x=>`<div class="img-th model-kiot-ref-image" title="${esc(x.product.name)} · SKU ${esc(x.product.sku)}"><img src="${esc(x.url)}" alt="Ảnh KiotViet · ${esc(x.product.name)}" loading="lazy" onerror="this.parentElement.remove()"/><em>KV</em></div>`).join('')}</div></section>` : ''}
@@ -24516,6 +24521,7 @@ window.PlatedioStartup?.ready();
 <link rel="stylesheet" href="assets/printer-voice.css?v=__DEPLOY_REVISION__">
 <script src="assets/printer-voice-policy.js?v=__DEPLOY_REVISION__"></script>
 <script src="assets/printer-voice.js?v=__DEPLOY_REVISION__"></script>
+<script src="assets/workshop-proposals.js?v=__DEPLOY_REVISION__"></script>
 <script src="printer-monitor.js?v=__DEPLOY_REVISION__"></script>
 <script src="assets/photo-album-owner.js?v=__DEPLOY_REVISION__"></script>
 <script src="plate-plan-files.js"></script>

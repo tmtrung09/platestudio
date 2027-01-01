@@ -1,0 +1,74 @@
+import {waitForAppReady} from './app-ready-qa.mjs';
+import {chromium} from 'playwright-core';
+import {mkdirSync} from 'node:fs';
+import {resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import assert from 'node:assert/strict';
+const out=resolve('qa-results/proposals');mkdirSync(out,{recursive:true});
+const browser=await chromium.launch({executablePath:process.env.CHROME_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true});
+try{
+ for(const width of [390,1440])for(const theme of ['light','dark']){
+  const context=await browser.newContext({viewport:{width,height:900},reducedMotion:'reduce'}),page=await context.newPage();
+  const errors=[];page.on('pageerror',error=>errors.push(error.message));
+  await page.route('**/*.supabase.co/**',route=>route.abort());
+  await page.route('**/supabase-js@2*',r=>r.fulfill({contentType:'application/javascript',body:'window.supabase={createClient:()=>({auth:{getSession:async()=>({data:{session:null}}),onAuthStateChange:()=>{}}})}'}));
+  await page.goto(pathToFileURL(resolve('plate-studio.html')).href,{waitUntil:'domcontentloaded'});
+ await waitForAppReady(page);
+  await page.waitForFunction(()=>typeof goPage==='function');
+  await page.evaluate(theme=>{
+   document.documentElement.dataset.theme=theme;
+   document.head.insertAdjacentHTML('beforeend','<style>#auth-ov{display:none!important}</style>');
+   cloudReady=false;currentUser=null;batchReports=[];fulfillmentCloudManualReports=[];
+   fils=[{id:'red',name:'Đỏ',hex:'#c44'},{id:'blue',name:'Xanh',hex:'#48c'}];
+   models=[{id:'m',name:'Hộp khăn giấy — Tên model dài để kiểm tra bố cục',images:['https://qa.invalid/missing.jpg'],parts:[{id:'body',name:'Thân',qtyPerModel:1,filamentIds:['red']}],variants:[{id:'s',name:'Nhỏ'},{id:'l',name:'Lớn'}]}];
+   orders=['a','b','cancelled'].map(id=>({id,note:`Đơn ${id}`,status:id==='cancelled'?'cancelled':'waiting',items:[{id:'item-'+id,modelId:'m',qty:10,variantId:id==='b'?'l':'s'}]}));
+   pitems=[{id:'p1',orderId:'a',orderItemId:'item-a',modelId:'m',variantId:'s',partId:'body',partName:'Thân',filamentId:'red',qty:10,qtyDone:2},{id:'p2',orderId:'b',orderItemId:'item-b',modelId:'m',variantId:'l',partId:'body',partName:'Thân',filamentId:'blue',qty:4,qtyDone:0},{id:'bad',orderId:'cancelled',modelId:'m',variantId:'s',partId:'body',filamentId:'red',qty:99,qtyDone:0}];
+   operations={qualityIssues:[{id:'issue',partId:'p1',orderId:'a',modelId:'m',qty:3,status:'open'}],printPlans:[]};normalizeOperations();
+   const machine=PRINT_MACHINES[0].id;
+   operations.printPlans=[{id:'plan',date:localPlanDate(),shift:'night',machines:{[machine]:{plate:{id:'planned',items:[{modelId:'m',variantId:'s',partId:'body',filamentId:'red',qty:3}]}}}}];
+   kiotViet={...kiotViet,catalog:Array.from({length:80},(_,i)=>({id:'sku-'+i,sku:'SKU-'+i,name:'Sản phẩm '+i,stock:0,minStock:2})),mappings:[{sku:'SKU-0',modelId:'m'}],salesImports:[{id:'report',period:{from:'2026-10-08',to:'2026-10-08'},sales:[{sku:'SKU-0',name:'Sản phẩm 0',qty:5,revenue:50000}]}]};
+   productionNeedsState.source='all';productionNeedsState.status='all';productionNeedsState.query='';
+   goPage('reminders',{historyMode:'none'});
+  },theme);
+  await page.evaluate(()=>{
+   currentUser={id:'test-user'};activeWorkspace={workspace_id:'test-ws',owner_user_id:'test-user'};
+   const state={files:[{name:'Hộp chuẩn',id:'v1',plates:2,state:'ready'}],links:[],requests:[],owner:true,workers:0,seen:new Date().toISOString()};
+   window.calls=[];
+   sb={rpc:async(fn,{w,op,p})=>{
+     if(fn!=='workshop_proposal'||w!=='test-ws')throw Error('wrong workspace');
+     calls.push([op,p]);
+     if(op==='list')return {data:structuredClone(state)};
+     if(op==='link')state.links=[p];
+     if(op==='unlink')state.links=[];
+     if(op==='send')state.requests.push({...p,title:'Hộp khăn giấy',created:state.seen,filename:'Hộp chuẩn',status:'finished',result:{rows:[{machine:'Mỹ Nam',model:'P1S',plate:1,sets:5,repeat:1,start:Date.now(),finish:Date.now()+3600000}],variants:[{plate:1,model:'P1S',sets:5,seconds:3600,grams:54}]}});
+     return {data:true};
+   }};
+   renderProductionNeeds();
+  });
+  page.setDefaultTimeout(5500);
+  await page.locator('[data-production-need="order:m:s"]').getByText('Tính tại xưởng').first().click();
+  const box=page.locator('dialog.ps-dispatch');
+  await page.selectOption('#wd-file','Hộp chuẩn');
+  await box.locator('[data-w=link]').click();
+  await page.waitForSelector('#wd-qty');
+  assert.equal(await page.inputValue('#wd-qty'),'5');
+  assert.equal(await page.inputValue('#wd-variant'),'s');
+  assert(await box.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+  await box.screenshot({path:out+'/configure-'+width+'-'+theme+'.png'});
+  await page.fill('#wd-qty','6');await box.locator('[data-w=send]').click();
+  assert.equal(await page.evaluate(()=>calls.filter(x=>x[0]==='send').length),0);
+  await page.fill('#wd-qty','5');await box.locator('[data-w=send]').click();
+  await box.locator('.wd-slot').waitFor();
+  assert.equal(await page.evaluate(()=>calls.filter(x=>x[0]==='send').length),1);
+  await box.screenshot({path:out+'/result-'+width+'-'+theme+'.png'});
+  await box.locator('[data-w=close]').click();
+  await page.evaluate(()=>viewModel('m'));
+  await page.locator('#dlg-mv').getByText('Cấu hình sản xuất · 3MF').click();
+  await page.waitForSelector('#wd-file');assert.equal(await page.inputValue('#wd-file'),'');
+  await page.selectOption('#wd-variant','s');assert.equal(await page.inputValue('#wd-file'),'Hộp chuẩn');
+  await box.locator('[data-w=close]').click();
+  assert.deepEqual(errors,[]);
+  console.log('PASS proposals',width,theme);
+  await context.close();
+ }
+}finally{await browser.close();}
