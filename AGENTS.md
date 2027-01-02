@@ -334,6 +334,14 @@
 
 ### Liên thông Điều phối xưởng
 
+- Lịch toàn xưởng gồm đơn tạo từ hai web và mẻ lẻ. Chỉ chủ xưởng được gửi
+  lệnh quản lý từ Plate Studio. Chặn lệnh cũ, lặp hoặc nhầm mẻ, chờ máy chính
+  xác nhận. Tải G-code phải kiểm tra quyền, máy và đúng lượt còn trong lịch.
+- Chỉ nhập kho bộ đủ plate đã kiểm đạt, theo đúng model và biến thể. Tách
+  hàng lỗi, hàng đã xuất và số đang chờ QC. Không tự ghi tồn KiotViet.
+  Mỗi bộ đã xếp hoặc đã có trong kho chỉ bù một nhu cầu tương ứng.
+  Khi đổi workspace, tài khoản hay mất đồng bộ, không dùng tồn cũ để trừ.
+
 - Chỉ chủ xưởng duyệt lịch sau khi kiểm tra vật liệu và phiên bản lịch. Chờ máy
   chính xác nhận trước khi hiển thị đã duyệt. Yêu cầu cũ hoặc trùng không đặt
   thêm lượt. Đơn thử không được duyệt. Chỉ báo xong khi đúng phiên in đã kết

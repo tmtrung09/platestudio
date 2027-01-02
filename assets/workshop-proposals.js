@@ -1,4 +1,4 @@
-/* Separate from model/production writes. Only a proposal can be requested here. */
+/* Owner commands require a fresh controller snapshot and a receipt. */
 (()=>{
  const h=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
  const stamp=x=>x?new Date(x).toLocaleString('vi-VN',{dateStyle:'short',timeStyle:'short'}):'—';
@@ -10,16 +10,77 @@
    if(!parts.length)return 0;
    return Math.max(0,Math.min(...parts.map(p=>Math.floor(row.parts.filter(x=>x.partId===p.id).reduce((s,x)=>s+x.unplanned,0)/Math.max(1,Number(p.qtyPerModel)||1)))));
  }
+ let stockCache;
+ const identity=()=>[cloudWorkspaceId(),currentUser?.id].join('/');
+ const supplyKey=(model,variant)=>JSON.stringify([model,variant||'']);
+ function binding(d,o){
+  if(o.model)return {model:o.model,variant:o.variant};
+  if(o.external)return d.bindings?.[o.id];
+  const name=d.files.find(f=>f.id===o.standard)?.name;
+  const linked=d.links.filter(l=>name&&l.filename===name);
+  return linked.length===1?linked[0]:null;
+ }
+ const freshFloor=f=>f?.seen&&Date.now()-Date.parse(f.seen)<90000;
+ function saveSupply(f,data){
+  const d={...f,files:data.files,links:data.links};
+  const stock=new Map();
+  for(const o of Object.values(f.orders||{})){
+   const link=binding(d,o);if(!link||o.conflict)continue;
+   const key=supplyKey(link.model,link.variant),v=stock.get(key)||{model:link.model,variant:link.variant,ready:0,planned:0};
+   v.ready+=o.stock;
+   v.planned+=Math.max(0,o.coverage-o.good-o.bad);
+   stock.set(key,v);
+  }
+  stockCache={stock,identity:identity(),seen:f.seen};
+ }
+ window.floorStock=()=>freshFloor(stockCache)&&stockCache.identity===identity()&&canAccess('plates.plan')&&activeWorkspace?.owner_user_id===currentUser?.id?Array.from(stockCache.stock.values()):[];
+ window.assignWorkshopSupply=rows=>{
+  const supply=new Map(window.floorStock().map(v=>[supplyKey(v.model,v.variant),{...v}]));
+  for(const row of rows){
+   if(!['order','outside'].includes(row.type)||!row.model)continue;
+   const v=row.parts[0]?.variantId||'',s=supply.get(supplyKey(row.model.id,v));if(!s)continue;
+   const variant=row.model.variants?.find(x=>x.id===v);
+   if(v&&!variant)continue;
+   const parts=partsForVariant(row.model,variant),qty=kits(row,row.model,variant);
+   if(!qty||!parts.every(p=>row.parts.filter(x=>x.partId===p.id&&(x.variantId||'')===v).length===1))continue;
+   const ready=Math.min(s.ready,qty),pending=Math.min(s.planned,qty-ready);
+   if(!(ready+pending))continue;
+   s.ready-=ready;s.planned-=pending;
+   row.workshop={ready,pending};
+   for(const part of parts){
+    const x=row.parts.find(x=>x.partId===part.id);
+    const used=Math.min(x.unplanned,(ready+pending)*Math.max(1,Number(part.qtyPerModel)||1));
+    x.unplanned-=used;x.planned+=used;
+   }
+  }
+ };
+ let stockLoading=false,lastCheck=0;
+ window.refreshFloorStock=async()=>{
+  if(stockLoading||!currentUser||activeWorkspace?.owner_user_id!==currentUser.id||!sb||!cloudWorkspaceId()||!canAccess('plates.plan')||Date.now()-lastCheck<30000)return;
+  stockLoading=true;lastCheck=Date.now();
+  const before=identity(),w=cloudWorkspaceId();
+  try{
+   const res=await sb.rpc('workshop_floor',{w,op:'list',p:{}});
+   if(res.error||!res.data?.orders||before!==identity())return;
+   const links=await sb.rpc('workshop_proposal',{w,op:'list',p:{offset:0}});
+   if(links.error||before!==identity())return;
+   const old=JSON.stringify(window.floorStock());
+   saveSupply(res.data,links.data);
+   if(curPage==='models'&&old!==JSON.stringify(window.floorStock()))patchModelSignals();
+   if(old!==JSON.stringify(window.floorStock())&&curPage==='reminders'&&!document.querySelector('dialog[open]')&&!document.activeElement?.matches('input,textarea,select'))renderProductionNeeds();
+  }catch{}finally{stockLoading=false}
+ };
+
  window.openWorkshopProposals=async function(modelId='',origin=''){
    if(!currentUser||!sb||!cloudWorkspaceId()||!canAccess('plates.plan'))return toast('Hãy đăng nhập workspace có quyền xếp plate.');
    if(document.querySelector('dialog.ps-dispatch'))return;
    const ws=cloudWorkspaceId(),uid=currentUser.id;
-   const row=origin?getProductionNeedRows().find(x=>x.id===origin):null;
+   let row=origin?getProductionNeedRows().find(x=>x.id===origin):null;
    if(origin&&!row?.model)return toast('Nhu cầu đã thay đổi. Hãy làm mới.');
    const modal=document.createElement('dialog');
    modal.className='ps-dispatch';modal.setAttribute('aria-label','Điều phối xưởng');
    modal.innerHTML=`<header><div><h2>Điều phối xưởng</h2><small id="wd-health">Đang lấy thư viện…</small></div><button class="btn-icon-only" data-w="close" aria-label="Đóng">${appIcon('close')}</button></header>
-    <nav><button data-w="config">Tạo yêu cầu</button><button data-w="recent">Lịch & tiến độ</button></nav>
+    <nav><button data-w="config">Tạo yêu cầu</button><button data-w="recent">Lịch & tiến độ</button><button data-w="floor" hidden>Toàn xưởng</button></nav>
     <p role="status"></p><section></section>`;
    document.body.append(modal);modal.showModal();
    const $=s=>modal.querySelector(s),note=t=>$('[role=status]').textContent=t;
@@ -144,12 +205,128 @@
      finally{busy=false}
    }
 
+ let floor,area='rows',filter='',count=16,focus='',form,photos=new Map(),message='',waiting='',loading=false;
+ const api=async(op,p={})=>{
+  if(!valid()||!data?.owner)throw Error('Cần quyền chủ xưởng.');
+  const result=await sb.rpc('workshop_floor',{w:ws,op,p});
+  if(!valid()||result.error)throw Error(result.error?.message||'Phiên đã đổi.');
+  return result.data;
+ };
+ async function readFloor(show=true){
+  if(loading)return false;
+  loading=true;
+  try{
+   const next=await api('list');
+   if(!next?.orders)throw Error('Chưa có dữ liệu xưởng.');
+   floor=next;saveSupply(floor,data);
+   if(!waiting&&floor.reply?.message)message=floor.reply.message;
+   if(waiting&&waiting===floor.reply?.nonce){message=floor.reply.message;waiting=''}
+   if(waiting&&!next.pending&&next.reply?.nonce!==waiting){waiting='';message='Không thấy phản hồi cho lệnh cũ. Hãy đối chiếu lại.'}
+   if(show&&view==='floor'&&!form){draw();note(message)}
+   return true;
+  }catch(e){if(show){note(e.message);if(view==='floor'&&!floor)$('section').innerHTML='<small>Chưa tải được lịch. Bấm Làm mới để thử lại.</small>'}}
+  finally{loading=false}
+ }
+ const floorPic=(key,label)=>`<span class="wd-photo" data-cover="${h(key)}">${photos.has(key)?picture(photos.get(key),label):key?'…':'Chưa có ảnh'}</span>`;
+ async function fillPhotos(){
+  const nodes=[...modal.querySelectorAll('[data-cover]')],keys=[...new Set(nodes.map(x=>x.dataset.cover).filter(k=>k&&!photos.has(k)))];
+  for(let i=0;i<keys.length;i+=20){
+   try{
+    const images=await api('photos',{keys:keys.slice(i,i+20)});
+    for(const [k,v] of Object.entries(images))if(/^data:image\/(png|jpeg);base64,/.test(v))photos.set(k,v);
+    for(const x of nodes)if(x.isConnected&&x.dataset.cover){if(photos.has(x.dataset.cover))x.innerHTML=picture(photos.get(x.dataset.cover),'Ảnh mẻ');else if(keys.slice(i,i+20).includes(x.dataset.cover))x.textContent='Chưa có ảnh'}
+   }catch{for(const x of nodes)if(x.textContent==='…')x.textContent='Lỗi tải ảnh';break}
+  }
+ }
+ const titles={skip:'Xóa mẻ',resize:'Đổi số lượng',cancel:'Hủy đơn',issue:'Xuất kho',qc:'Ghi QC',done:'Đã in xong',failed:'Báo hỏng',delay:'Chậm 20 phút'};
+ const resolveLink=o=>binding({...floor,files:data.files,links:data.links},o);
+ const canWrite=()=>freshFloor(floor)&&!floor.pending&&!waiting;
+ const cmd=(op,id)=>`<button data-w="floor-confirm" data-op="${op}" data-id="${h(id)}" ${canWrite()?'':'disabled'}>${titles[op]}</button>`;
+ function rowCard(r){
+  let url='';
+  if(r.variant&&floor.origin==='https://dieu-phoi-xuong-29-12.betweenus57btuxuong.chatgpt.site'){
+   url=floor.origin+'/#'+new URLSearchParams({'plate-file':r.unit,machine:r.machine,variant:r.variant});
+  }
+  return `<article><div class="wd-title">${floorPic(r.photo,r.label)}<div><b>${h(r.machine)} · ${h(r.label)}</b><small>${h(r.material)} ${r.sets?`· ${r.sets} bộ`:''}</small></div></div>
+  <p>${stamp(r.start)} → ${stamp(r.end)}</p><div class="wd-row">${url?`<a href="${h(url)}" target="_blank" rel="noopener noreferrer">Tải G-code ↗</a>`:''}${r.prepared?'<small>Đang chuẩn bị</small>':cmd('skip',r.unit)}</div></article>`;
+ }
+ function runCard(r){
+  return `<article><b>${h(r.machine)} · ${r.percent!=null?h(r.percent)+'%':r.mismatch?'Cần đối chiếu':r.editable?'Đang in':'Chờ xác minh'}</b>
+   <div class="wd-title">${floorPic(r.devicePhoto||(!r.mismatch&&r.photo),r.reported)}<div><small>${r.reported?'Máy báo':'Xưởng đã ghi'}</small>${h(r.reported||r.label)}</div></div>
+   ${r.mismatch?`<div class="wd-title">${floorPic(r.photo,r.label)}<div><small>Xưởng đã ghi</small>${h(r.label)}</div></div>`:''}
+   ${r.editable?`<div class="wd-row">${r.canDone?cmd('done',r.id):cmd('delay',r.id)}${cmd('failed',r.id)}</div>`:'<small>Kiểm tra máy tại Điều phối xưởng trước khi ghi tiến độ.</small>'}</article>`;
+ }
+ function orderCard4(o){
+  const rem=o.done-o.good-o.bad,link=resolveLink(o),m=models.find(x=>x.id===link?.model),v=m?.variants?.find(x=>x.id===link?.variant);
+  return `<article><div class="wd-title">${floorPic(o.plates[0]?.photo,o.name)}<div><b>${h(o.name)}</b><small>${o.external?'Plate Studio':'Tại xưởng'} · ${o.qty?o.qty+' bộ':'Đã hủy'}</small></div></div>
+    <div class="f4-stats"><span>Đủ bộ <b>${o.done}</b></span><span>Đạt <b>${o.good}</b></span><span>Lỗi <b>${o.bad}</b></span><span>Tồn <b>${o.stock}</b></span></div>
+    ${o.conflict?'<strong>Đã thay đổi sản lượng sau QC. Tạm khóa kho để đối chiếu.</strong>':''}
+    ${o.busy?'<small>Máy phụ đang tính lại…</small>':o.error?`<small>${h(o.error)}</small>`:''}
+    ${m?`<small>${h(m.name)} · ${h(v?.name||'Mẫu gốc')}</small>`:'<small>Chưa có liên kết duy nhất với model chuẩn. Chưa thể nhập kho.</small>'}
+    <div class="wd-row">${area==='orders'&&!o.busy&&o.qty?cmd('resize',o.id)+cmd('cancel',o.id):''}${rem>0&&m&&(!link.variant||v)?cmd('qc',o.id):''}${o.stock?cmd('issue',o.id):''}</div>
+    <details><summary>Chi tiết ${o.plates.length} plate · Đã xuất ${o.issued}</summary>${o.plates.map(p=>`<div class="wd-title">${floorPic(p.photo,o.name)}<div>Plate ${p.plate} · ${p.done} xong · ${p.active} đang xử lý<small>${p.planned} đã xếp · ${p.waiting} chờ · ${p.failed} lỗi · ${p.skipped} đã bỏ</small></div></div>`).join('')}</details>
+    ${floor.rows.some(x=>x.order===o.id)?`<button data-w="floor-order" data-id="${h(o.id)}">Xem lịch đơn</button>`:''}</article>`;
+ }
+ function confirmation(){
+  const {op,x}=form;
+  const field=(id,title,max,value,min=0)=>`<label>${title}<input id="f4-${id}" type="number" min="${min}" max="${max}" value="${value}" required></label>`;
+  const rem=x.done-x.good-x.bad;
+  const link=op==='qc'&&resolveLink(x),m=link&&models.find(y=>y.id===link.model);
+  return `<article><h3>${titles[op]}</h3><div class="wd-title">${floorPic(x.photo||x.devicePhoto||x.plates?.[0]?.photo,x.name||x.label)}<div><b>${h(x.name||x.label)}</b><small>${h(x.machine||'')}${x.start?' · '+stamp(x.start):''}</small></div></div>
+   ${op==='resize'?field('quantity','Thành phẩm mới · hiện có '+x.qty,1000,x.qty,1):op==='qc'?`<p>${h(m?.name)} · ${h(m?.variants?.find(y=>y.id===link.variant)?.name||'Mẫu gốc')} · ${rem} bộ chờ QC</p>${field('good','Đạt và nhập kho',rem,0)}${field('bad','Lỗi, không nhập kho',rem,0)}<small>Chỉ ghi bộ đã kiểm, chưa nhập kho từ nguồn khác.</small>`:op==='issue'?field('issued','Xuất khỏi tồn xưởng · còn '+x.stock,x.stock,1,1):op==='cancel'?'<p>Hủy toàn bộ lượt chưa chạy. Giữ lịch sử và mẻ đang in.</p>':op==='skip'?'<p>Bỏ đúng một lượt. Đơn có thể thiếu chi tiết.</p>':'<p>Đã đối chiếu đúng mẻ tại máy?</p>'}
+   <div class="wd-row"><button data-w="floor-back">Quay lại</button><button class="wd-go" data-w="floor-save">Xác nhận</button></div></article>`;
+ }
+ function floorHtml(){
+  if(!floor)return '<small>Đang lấy lịch từ xưởng…</small>';
+  if(form)return confirmation();
+  const orders=Object.values(floor.orders).reverse();
+  const tabs=[['rows','Lịch',floor.rows],['runs','Tại máy',floor.runs],['orders','Đơn',orders],['stock','QC & kho',orders.filter(o=>o.done||o.good||o.bad)]];
+  const items=tabs.find(t=>t[0]===area)[2].filter(x=>(!focus||x.order===focus)&&fold([x.name,x.label,x.machine,x.reported,x.material,x.id].join(' ')).includes(fold(filter)));
+  const status=!freshFloor(floor)?'Dữ liệu cũ · tạm khóa thao tác':floor.pending||waiting?'Đang chờ máy chính xác nhận…':'Cập nhật '+stamp(floor.seen);
+  return `<div class="wd-row f4-tabs">${tabs.map(([key,title,list])=>`<button data-w="floor-tab" data-id="${key}" aria-pressed="${area===key}">${title} ${list.length}</button>`).join('')}</div>
+   <small>${status}</small>${focus?'<button data-w="floor-tab" data-id="rows">Bỏ lọc theo đơn</button>':''}
+   <input id="f4-find" type="search" value="${h(filter)}" placeholder="Tìm đơn, máy hoặc mẻ…" aria-label="Tìm trong xưởng">
+   ${area==='stock'?`<details><summary>Sổ nhập xuất gần đây</summary>${(floor.events||[]).map(e=>`<p>${stamp(e.at)} · ${h(floor.orders[e.id]?.name||e.id)} · ${e.issued?'Xuất '+e.issued:`Đạt ${e.good} · Lỗi ${e.bad}`}</p>`).join('')}</details>`:''}
+   ${items.slice(0,count).map(area==='rows'?rowCard:area==='runs'?runCard:orderCard4).join('')||'<small>Không có mục phù hợp.</small>'}
+   ${items.length>count?'<button data-w="floor-more">Xem thêm</button>':''}`;
+ }
+ async function floorClick(op,b){
+  const id=b.dataset.id;
+  if(op==='floor-save'){
+   const {op:action,x,nonce,tag}=form;
+   const val=key=>{const el=$('#f4-'+key);if(!el?.reportValidity())throw Error('Kiểm tra lại số lượng.');return el.valueAsNumber};
+   busy=true;b.disabled=true;
+   try{
+    const p={tag,nonce,confirmed:true,id:x.id};
+    if(action==='qc'){
+     const l=resolveLink(x);Object.assign(p,{model:l.model,variant:l.variant||'',good:val('good'),bad:val('bad')});
+     if(p.good+p.bad<1||p.good+p.bad>x.done-x.good-x.bad)throw Error('Tổng đạt và lỗi vượt số chờ QC hoặc bằng 0.');
+    }else if(action==='issue')p.issued=val('issued');
+    else if(action==='resize'){p.quantity=val('quantity');if(p.quantity===x.qty)throw Error('Nhập số lượng mới.')}
+    else if(action==='skip')Object.assign(p,{unit:x.unit,machine:x.machine,variantId:x.variant});
+    else if(action!=='cancel')p.run=x.id;
+    await api(action,p);waiting=nonce;message='Chờ xưởng xác nhận.';form=null;draw();await readFloor();
+   }catch(e){note(e.message)}finally{b.disabled=false;busy=false}
+   return;
+  }
+  if(op==='floor-confirm'){
+   const a=b.dataset.op,x=a==='skip'?floor.rows.find(r=>r.unit===id):['done','failed','delay'].includes(a)?floor.runs.find(r=>r.id===id):floor.orders[id];
+   if(!x||!canWrite())return note('Làm mới lịch để kiểm tra.');
+   form={x,op:a,tag:floor.tag,nonce:crypto.randomUUID()};
+  }else if(op==='floor-more')count+=16;
+  else if(op==='floor-tab'||op==='floor-order'){focus=op==='floor-order'?id:'';area=focus?'rows':id;filter='';count=16}
+  else{form=null;view='floor';draw();await readFloor();return}
+  draw();if(op!=='floor-more')$('section').scrollTop=0;
+ }
+
    function draw(){
      if(!data)return;
      for(const b of modal.querySelectorAll('nav button'))b.setAttribute('aria-pressed',String(b.dataset.w===view));
      $('#wd-health').textContent=(data.seen&&Date.now()-Date.parse(data.seen)<110000?data.workers+' máy phụ sẵn sàng':'Chờ máy chính kết nối')+' · '+data.files.length+' file chuẩn';
      const content=$('section'),scroll=content.scrollTop,expanded=[...content.querySelectorAll('details')].map(d=>d.open);
-     content.innerHTML=view==='config'?config():recent();
+     $('[data-w=floor]').hidden=!data.owner;
+     content.innerHTML=view==='floor'?floorHtml():view==='config'?config():recent();
+     if(view==='floor')fillPhotos();
      content.querySelectorAll('details').forEach((d,i)=>d.open=!!expanded[i]);content.scrollTop=scroll;
    }
    async function act(op){
@@ -163,6 +340,7 @@
          await rpc(op,{model,variant,filename:op==='link'?file:link().filename,version:f?.id});msg=op==='link'?'Đã lưu liên kết.':'Đã gỡ liên kết.';
        }
        if(op==='send'){
+         if(origin&&data.owner){if(!await readFloor(false)||!freshFloor(floor))throw Error('Chờ cập nhật tồn xưởng.');}
          if(!f||link()?.filename!==file)throw Error('Liên kết đã thay đổi.');
          const n=Number(qty);
          if(!Number.isInteger(n)||n<1||n>1000||!selected.length)throw Error('Nhập từ 1 đến 1.000 thành phẩm và chọn dòng máy.');
@@ -175,6 +353,9 @@
          await rpc('send',{...body,id:nonce});last='';page=0;view='recent';msg='Đã nhận yêu cầu tính phương án.';
        }
        data=await rpc('list',{offset:12*page});
+       if(data.owner&&origin&&op!=='poll'){
+         await readFloor(false);row=getProductionNeedRows().find(x=>x.id===origin);
+       }
        if(op!=='poll')file=link()?.filename||'';
        draw();note(msg);if(op==='send')$('section').scrollTop=0;if(op==='link')$('#wd-qty')?.scrollIntoView({block:'center'});
      }catch(e){note(msg+' '+e.message+' Có thể bấm Làm mới để kiểm tra.')}
@@ -186,6 +367,9 @@
      e.stopPropagation();const btn=e.target.closest('[data-w]'),op=btn?.dataset.w;if(!op)return;
      if(op==='close')return modal.close();
      if(busy||!valid())return;
+     if(op==='floor'&&view!=='floor'){area='rows';focus='';filter='';message=''}
+     if(op==='floor'||op.startsWith('floor-')||view==='floor'&&op==='refresh')return floorClick(op,btn);
+     if(op==='config'||op==='recent')form=null;
      const r=data?.requests.find(x=>x.id===btn.closest('article')?.dataset.id);
      if(op==='review'){review=r.id;reviewTag=r.live.tag;draw();$('section').scrollTop=0;return}
      if(op==='back-list'){review='';draw();return}
@@ -205,15 +389,17 @@
      act(op);
    });
    modal.addEventListener('input',e=>{
-     const t=e.target;if(t.id==='wd-qty')qty=t.value;
+     const t=e.target;
+     if(t.id==='f4-find'){filter=t.value;count=16;const at=t.selectionStart;draw();const el=$('#f4-find');el.focus();el.setSelectionRange(at,at);return}
+     if(t.id==='wd-qty')qty=t.value;
      if(t.id==='wd-find'){search=t.value;limit=18;$('#wd-list').innerHTML=pickList()}
    });
    modal.addEventListener('change',e=>{
      if(e.target.matches('fieldset input[type=checkbox]'))selected=[...modal.querySelectorAll('fieldset input:checked')].map(x=>x.value);
    });
 
-   modal.addEventListener('close',()=>{clearInterval(timer);modal.remove()});
-   timer=setInterval(()=>{if(!valid())modal.close();else if(view==='recent'&&!review&&!document.hidden&&!busy)act('poll')},9000);
+   modal.addEventListener('close',()=>{clearInterval(timer);modal.remove();if(identity()===[ws,uid].join('/')&&stockCache){if(curPage==='models')patchModelSignals();if(curPage==='reminders'&&!document.activeElement?.matches('input,textarea'))renderProductionNeeds()}});
+   timer=setInterval(()=>{if(!valid())modal.close();else if(view==='floor'&&!form&&!document.hidden&&!busy&&document.activeElement?.id!=='f4-find')readFloor();else if(view==='recent'&&!review&&!document.hidden&&!busy)act('poll')},9000);
    await act('refresh');
  };
 })();

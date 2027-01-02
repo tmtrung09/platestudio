@@ -77,3 +77,15 @@ dialog.ps-dispatch{padding:12px;gap:10px}
 
 .ps-dispatch svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.8}
 .ps-dispatch .wd-tile .wd-photo img{object-fit:contain}.ps-dispatch .wd-title em{white-space:normal}
+
+.ps-dispatch .f4-tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
+.ps-dispatch .f4-tabs button{padding:6px 2px;font-size:13px}
+.ps-dispatch .f4-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:4px}
+.ps-dispatch .f4-stats span{text-align:center;border:1px solid var(--bm);padding:6px 2px;border-radius:9px;font-size:12px}
+.ps-dispatch .f4-stats b{display:block;font-size:18px}
+.ps-dispatch [data-cover]{font-size:11px;text-align:center;line-height:1.3}
+.ps-dispatch [data-cover] .wd-photo{height:100%;width:100%}
+.ps-dispatch [data-op=cancel],.ps-dispatch [data-op=skip],.ps-dispatch [data-op=failed]{color:var(--red,#c95243)}
+.ps-dispatch section a{color:var(--ac);font-weight:600}
+.ps-dispatch section article{overflow-wrap:anywhere}
+@media(max-width:490px){.ps-dispatch nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}.ps-dispatch nav button{padding:4px;font-size:12px}}

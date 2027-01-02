@@ -35,6 +35,7 @@ try{
    const state={files:[{name:'Hộp chuẩn',cover:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',id:'v1',plates:2,state:'ready'}],links:[],requests:[],owner:true,workers:0,seen:new Date().toISOString()};
    window.calls=[];
    sb={rpc:async(fn,{w,op,p})=>{
+     if(fn==='workshop_floor')return {data:{seen:new Date().toISOString(),orders:{},runs:[],rows:[]}};
      if(fn==='workshop_control'){calls.push([op,p]);return {data:true}}if(fn!=='workshop_proposal'||w!=='test-ws')throw Error('wrong workspace');
      calls.push([op,p]);
      if(op==='list')return {data:structuredClone(state)};
@@ -90,7 +91,44 @@ try{
   await page.locator('#dlg-mv').getByText('Cấu hình sản xuất · 3MF').click();
   await box.locator('[data-kind=file]').waitFor();assert.match(await box.locator('[data-kind=file]').innerText(),/Chọn file/);
   await box.locator('[data-kind=variant]').click();await box.locator('[data-ref=s]').click();assert.match(await box.locator('[data-kind=file]').innerText(),/Hộp chuẩn/);
-  await box.locator('[data-w=close]').click();
+
+  await page.evaluate(()=>{
+    const prev=sb.rpc;
+    const order={id:'local',name:'Hộp khăn giấy',standard:'v1',qty:5,done:3,coverage:4,good:1,bad:1,issued:0,stock:1,plates:[{plate:1,done:3,planned:1,active:0,skipped:1,waiting:0,failed:1,photo:'a'}]};
+    const f={orders:{local:order},seen:new Date().toISOString(),tag:'v1',bindings:{},origin:'https://dieu-phoi-xuong-29-12.betweenus57btuxuong.chatgpt.site',rows:[{label:'Hộp khăn giấy · Nắp',machine:'Mỹ Nữ',variant:'P1S',unit:'job@1',order:'local',start:Date.now(),end:Date.now()+3600000,material:'PLA · Trắng',photo:'a'}],runs:[{id:'run',machine:'Jessica',label:'Hộp khăn giấy',editable:true,percent:45,photo:'a'}]};
+    sb.rpc=async(name,args)=>{
+      if(name!=='workshop_floor')return prev(name,args);
+      if(args.op==='photos')return {data:{a:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}};
+      if(args.op==='list')return {data:structuredClone(f)};
+      calls.push([args.op,args.p]);f.reply={nonce:args.p.nonce,message:'Đã xác nhận'};return {data:args.p.nonce};
+    };
+  });
+  await box.locator('[data-w=floor]').click();
+  const click=async selector=>box.locator(selector).first().click();
+  await box.locator('[data-op=skip]').waitFor();
+  assert.equal(await page.evaluate(()=>floorStock()[0].ready),1);
+  assert.equal(await page.evaluate(()=>getProductionNeedRows().find(r=>r.id==='order:m:s').workshop.pending),2);
+  assert.match(await box.locator('a').first().getAttribute('href'),/plate-file=job%401/);
+  await click('[data-op=skip]');await click('[data-w=floor-back]');
+  assert.equal(await page.evaluate(()=>calls.filter(x=>x[0]==='skip').length),0);
+  for(const [area,op] of [['rows','skip'],['runs','delay'],['orders','resize'],['orders','cancel'],['stock','qc'],['stock','issue']]){
+    await click('[data-w=floor-tab][data-id='+area+']');
+    await box.locator('[data-cover] img').first().waitFor();
+    if(op==='qc')await box.screenshot({path:out+'/floor-'+width+'-'+theme+'.png'});
+    assert(await box.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+    await click('[data-op='+op+']');
+    if(op==='resize')await page.fill('#f4-quantity','6');
+    if(op==='qc'){
+      await click('[data-w=floor-save]');
+      assert.equal(await page.evaluate(()=>calls.filter(x=>x[0]==='qc').length),0);
+      await page.fill('#f4-good','1');
+    }
+    await click('[data-w=floor-save]');
+    await box.locator('[data-w=floor-tab]').first().waitFor();
+    assert.equal(await page.evaluate(op=>calls.filter(x=>x[0]===op&&x[1].confirmed).length,op),1);
+  }
+  await page.evaluate(()=>{activeWorkspace={workspace_id:'changed'}});
+  assert.equal(await page.evaluate(()=>floorStock().length),0);
   assert.deepEqual(errors,[]);
   console.log('PASS proposals',width,theme);
   await context.close();
