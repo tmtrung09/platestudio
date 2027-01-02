@@ -9179,6 +9179,7 @@ function renderProductionNavigation(page){
   let nav=root.querySelector(':scope > .production-navigation-slot');
   if(!nav){nav=document.createElement('div');nav.className='production-navigation-slot';const heading=root.querySelector(':scope > .page-heading');if(heading)heading.after(nav);else root.prepend(nav);}
   nav.innerHTML=productionNavigationHTML(page);
+  if(page==='progress'&&currentUser&&canAccess('plates.plan'))nav.querySelector('nav').insertAdjacentHTML('beforeend','<button type="button" class="btn btn-ghost btn-sm" onclick="openWorkshopProposals()">Lịch in tại xưởng</button>');
   root.classList.add('production-surface');
   saveLocalValue('ps_production_mode',productionMode(page)==='needs'?'reminders':productionMode(page)==='plates'?'plates':'progress');
 }

@@ -32,15 +32,15 @@ try{
   },theme);
   await page.evaluate(()=>{
    currentUser={id:'test-user'};activeWorkspace={workspace_id:'test-ws',owner_user_id:'test-user'};
-   const state={files:[{name:'Hộp chuẩn',id:'v1',plates:2,state:'ready'}],links:[],requests:[],owner:true,workers:0,seen:new Date().toISOString()};
+   const state={files:[{name:'Hộp chuẩn',cover:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',id:'v1',plates:2,state:'ready'}],links:[],requests:[],owner:true,workers:0,seen:new Date().toISOString()};
    window.calls=[];
    sb={rpc:async(fn,{w,op,p})=>{
-     if(fn!=='workshop_proposal'||w!=='test-ws')throw Error('wrong workspace');
+     if(fn==='workshop_control'){calls.push([op,p]);return {data:true}}if(fn!=='workshop_proposal'||w!=='test-ws')throw Error('wrong workspace');
      calls.push([op,p]);
      if(op==='list')return {data:structuredClone(state)};
      if(op==='link')state.links=[p];
      if(op==='unlink')state.links=[];
-     if(op==='send')state.requests.push({...p,title:'Hộp khăn giấy',created:state.seen,filename:'Hộp chuẩn',status:'finished',result:{rows:[{machine:'Mỹ Nam',model:'P1S',plate:1,sets:5,repeat:1,start:Date.now(),finish:Date.now()+3600000}],variants:[{plate:1,model:'P1S',sets:5,seconds:3600,grams:54}]}});
+     if(op==='send')state.requests.push({...p,live:{tag:'a1',quantity:5,runs:[],canApprove:true,phase:'proposal',materials:[{model:'P1S',plate:1,slots:[{color:'#121212',name:'PLA'}],warnings:[]}]},title:'Hộp khăn giấy',created:state.seen,filename:'Hộp chuẩn',status:'finished',result:{rows:[{machine:'Mỹ Nam',model:'P1S',plate:1,sets:5,repeat:1,start:Date.now(),finish:Date.now()+3600000}],variants:[{plate:1,model:'P1S',sets:5,seconds:3600,grams:54}]}});
      return {data:true};
    }};
    renderProductionNeeds();
@@ -48,11 +48,11 @@ try{
   page.setDefaultTimeout(5500);
   await page.locator('[data-production-need="order:m:s"]').getByText('Tính tại xưởng').first().click();
   const box=page.locator('dialog.ps-dispatch');
-  await page.selectOption('#wd-file','Hộp chuẩn');
+  await box.locator('[data-kind=file]').click();await box.locator('[data-w=choose]').first().click();
   await box.locator('[data-w=link]').click();
   await page.waitForSelector('#wd-qty');
   assert.equal(await page.inputValue('#wd-qty'),'5');
-  assert.equal(await page.inputValue('#wd-variant'),'s');
+  assert.match(await box.locator('[data-kind=variant]').innerText(),/Nhỏ/);
   assert(await box.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
   await box.screenshot({path:out+'/configure-'+width+'-'+theme+'.png'});
   await page.fill('#wd-qty','6');await box.locator('[data-w=send]').click();
@@ -61,11 +61,35 @@ try{
   await box.locator('.wd-slot').waitFor();
   assert.equal(await page.evaluate(()=>calls.filter(x=>x[0]==='send').length),1);
   await box.screenshot({path:out+'/result-'+width+'-'+theme+'.png'});
+  await box.locator('[data-w=review]').click();
+  await box.locator('[data-op=approve]').click();
+  assert.equal(await page.evaluate(()=>calls.filter(x=>x[0]==='approve').length),0);
+  await box.locator('#wd-confirm').check();
+  await box.locator('[data-op=approve]').click();
+  assert.equal(await page.evaluate(()=>calls.filter(x=>x[0]==='approve').length),1);
+  assert.match(await box.innerText(),/Chờ xưởng xác nhận/);
+  await box.locator('[data-w=config]').click();
+  await box.locator('[data-kind=file]').click();
+  assert.equal(await box.locator('.wd-gallery img').count(),1);
+  await box.locator('[data-w=close]').click();
+  await page.evaluate(()=>{
+    models.push(...Array.from({length:300},(_,k)=>({id:'m'+k,name:'Đèn '+k,images:['plate-studio-mark.svg'],variants:[]})));
+    return openWorkshopProposals();
+  });
+  await box.locator('[data-w=config]').click();
+  assert.equal(await box.locator('.wd-gallery button').count(),18);
+  await page.fill('#wd-find','den 299');
+  assert.equal(await box.locator('.wd-gallery button').count(),1);
+  await box.locator('.wd-tile img').waitFor();
+  await box.locator('.wd-tile').click();
+  assert.equal(await box.locator('[data-kind=model] img').count(),1);
+  assert.equal(await box.locator('select').count(),0);
+
   await box.locator('[data-w=close]').click();
   await page.evaluate(()=>viewModel('m'));
   await page.locator('#dlg-mv').getByText('Cấu hình sản xuất · 3MF').click();
-  await page.waitForSelector('#wd-file');assert.equal(await page.inputValue('#wd-file'),'');
-  await page.selectOption('#wd-variant','s');assert.equal(await page.inputValue('#wd-file'),'Hộp chuẩn');
+  await box.locator('[data-kind=file]').waitFor();assert.match(await box.locator('[data-kind=file]').innerText(),/Chọn file/);
+  await box.locator('[data-kind=variant]').click();await box.locator('[data-ref=s]').click();assert.match(await box.locator('[data-kind=file]').innerText(),/Hộp chuẩn/);
   await box.locator('[data-w=close]').click();
   assert.deepEqual(errors,[]);
   console.log('PASS proposals',width,theme);

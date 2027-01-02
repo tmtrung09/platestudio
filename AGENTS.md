@@ -25,6 +25,12 @@
 
 ### Nhận diện, tìm kiếm và chọn dữ liệu
 
+- Trong Điều phối xưởng và mọi luồng liên thông, luôn hiển thị danh sách chọn
+  bằng ảnh cho model, biến thể, part và file 3MF. Hiện ảnh cả trước và sau khi
+  chọn, kể cả trong hộp thoại. Ưu tiên ảnh riêng của biến thể, dùng ảnh model
+  nếu thiếu. File chuẩn dùng ảnh plate thật. Không thay thư viện bằng ô chọn
+  chỉ có tên. Kiểm tra các bộ chọn bằng ảnh trên desktop và điện thoại.
+
 - Bộ chọn model/sản phẩm/part/biến thể có nhiều mục phải có tìm kiếm ngay trong
   nơi chọn, không dùng dropdown chỉ có tên để duyệt thư viện. Dùng tìm kiếm chung
   hỗ trợ tiếng Việt có/không dấu theo tên và thuộc tính liên quan như biến thể,
@@ -327,6 +333,11 @@
 ## Không gian Sản xuất
 
 ### Liên thông Điều phối xưởng
+
+- Chỉ chủ xưởng duyệt lịch sau khi kiểm tra vật liệu và phiên bản lịch. Chờ máy
+  chính xác nhận trước khi hiển thị đã duyệt. Yêu cầu cũ hoặc trùng không đặt
+  thêm lượt. Đơn thử không được duyệt. Chỉ báo xong khi đúng phiên in đã kết
+  thúc. Tiến độ in tách biệt với kiểm tra chất lượng và nhập thành phẩm.
 
 - Chủ xưởng liên kết model và biến thể với một file trong thư viện model chuẩn.
   Tên file xác định liên kết. Mỗi yêu cầu chốt phiên bản nội dung để không dùng
